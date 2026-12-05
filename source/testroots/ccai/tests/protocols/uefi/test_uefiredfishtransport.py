@@ -963,3 +963,181 @@ def test_post_body_has_content_type() -> None:
     headers = mock_session.post.call_args.kwargs["headers"]
     testbase.assert_equal(headers.get("Content-Type"), "application/json")
     return
+
+
+# ---------------------------------------------------------------------------
+# request() status reporting (MYT-068), timeouts (MYT-392) and task-monitor
+# error responses (MYT-580)
+# ---------------------------------------------------------------------------
+
+
+def _connected_token_transport(mock_session: MagicMock,
+                               aspects: Optional[UefiCmdAspects] = None) -> UefiRedfishTransport:
+    """
+        Build a transport connected (with a pre-issued token) over
+        ``mock_session``.
+
+        :param mock_session: The mocked :class:`requests.Session`.
+        :param aspects: Optional default aspects.
+
+        :returns: The connected transport.
+    """
+    credential = UefiRedfishCredential(base_url="https://bmc.example.com", token="tok-aaa")
+    with patch("ccai.protocols.uefi.uefiredfishtransport.requests.Session", return_value=mock_session):
+        if aspects is None:
+            transport = UefiRedfishTransport(credential=credential)
+        else:
+            transport = UefiRedfishTransport(credential=credential, aspects=aspects)
+        transport.connect()
+    return transport
+
+
+def test_request_returns_status_and_body() -> None:
+    """
+        :meth:`request` reports the final HTTP status with the body.
+    """
+    mock_session = _make_session_mock()
+    mock_session.post.return_value = _make_response(status_code=204, headers={}, body=None)
+    transport = _connected_token_transport(mock_session=mock_session)
+
+    status, body = transport.request(method="POST", path="/redfish/v1/Systems/1/Actions/ComputerSystem.Reset",
+                                     body={"ResetType": "ForceRestart"})
+
+    testbase.assert_equal(status, 204)
+    testbase.assert_equal(body, {})
+    return
+
+
+def test_request_returns_error_status_instead_of_raising() -> None:
+    """
+        A final non-success status is returned to the caller by
+        :meth:`request` (the verbs still raise).
+    """
+    mock_session = _make_session_mock()
+    mock_session.get.return_value = _make_response(status_code=404, headers={},
+                                                   body={"error": {"code": "Base.1.0.ResourceMissingAtURI"}})
+    transport = _connected_token_transport(mock_session=mock_session)
+
+    status, body = transport.request(method="GET", path="/redfish/v1/Nope")
+
+    testbase.assert_equal(status, 404)
+    testbase.assert_true("error" in body)
+    with testbase.raises(UefiTransportError):
+        transport.get(path="/redfish/v1/Nope")
+    return
+
+
+def test_redfish_requests_carry_a_timeout() -> None:
+    """
+        MYT-392: every request carries ``timeout=(connection_timeout,
+        inactivity_timeout)`` so a silent BMC cannot block forever.
+    """
+    mock_session = _make_session_mock()
+    mock_session.get.return_value = _make_response(status_code=200, headers={}, body={"Id": "RootService"})
+    aspects = UefiCmdAspects(connection_timeout=7.0, inactivity_timeout=30.0)
+    transport = _connected_token_transport(mock_session=mock_session, aspects=aspects)
+
+    transport.get(path="/redfish/v1/")
+
+    testbase.assert_equal(mock_session.get.call_args.kwargs.get("timeout"), (7.0, 30.0))
+    return
+
+
+def test_redfish_login_carries_a_timeout() -> None:
+    """
+        MYT-392: the session login POST carries a timeout too.
+    """
+    credential = UefiRedfishCredential(base_url="https://bmc.example.com", username="admin", password="pw")
+    mock_session = _make_session_mock()
+    mock_session.post.return_value = _make_response(
+        status_code=201, headers={"X-Auth-Token": "tok", "Location": "/redfish/v1/SessionService/Sessions/1"},
+        body={},
+    )
+    with patch("ccai.protocols.uefi.uefiredfishtransport.requests.Session", return_value=mock_session):
+        transport = UefiRedfishTransport(credential=credential)
+        transport.connect()
+
+    testbase.assert_true(mock_session.post.call_args.kwargs.get("timeout") is not None)
+    return
+
+
+def test_redfish_request_timeout_raises_timeouterror() -> None:
+    """
+        MYT-392: a :mod:`requests` timeout surfaces as :class:`TimeoutError`.
+    """
+    import requests
+
+    mock_session = _make_session_mock()
+    mock_session.get.side_effect = requests.exceptions.ReadTimeout("read timed out")
+    transport = _connected_token_transport(mock_session=mock_session)
+
+    with testbase.raises(TimeoutError):
+        transport.get(path="/redfish/v1/")
+    return
+
+
+def test_task_monitor_final_error_response_is_not_a_timeout() -> None:
+    """
+        MYT-580: a task monitor that answers with the operation's final
+        error status fails the operation at once instead of being polled
+        until completion_timeout.
+    """
+    mock_session = _make_session_mock()
+    mock_session.post.return_value = _make_response(
+        status_code=202, headers={"Location": "/redfish/v1/TaskService/TaskMonitors/1"}, body={},
+    )
+    mock_session.get.return_value = _make_response(
+        status_code=400, headers={},
+        body={"error": {"code": "Base.1.8.GeneralError", "message": "Firmware image rejected"}},
+    )
+    transport = _connected_token_transport(mock_session=mock_session, aspects=_short_aspects())
+
+    with patch("ccai.protocols.uefi.uefiredfishtransport.time.sleep"):
+        with testbase.raises(UefiTransportError) as raised:
+            transport.post(path="/redfish/v1/UpdateService/Actions/SimpleUpdate", body={})
+
+    testbase.assert_equal(mock_session.get.call_count, 1)
+    testbase.assert_true("Firmware image rejected" in str(raised.exception))
+    return
+
+
+# ---------------------------------------------------------------------------
+# MYT-576 / D32: multipart HTTP push carries UpdateParameters + UpdateFile
+# ---------------------------------------------------------------------------
+
+def test_upload_sends_update_parameters_before_update_file() -> None:
+    """
+        MYT-576 / D32: DMTF DSP0266 multipart HTTP push update - the
+        multipart body has an ``UpdateParameters`` JSON part and an
+        ``UpdateFile`` part; both go to the given MultipartHttpPushUri.
+    """
+    import io as _io
+
+    credential = UefiRedfishCredential(base_url="https://bmc.example.com", token="tok-aaa")
+    captured: Dict[str, Any] = {}
+
+    def _session_factory() -> MagicMock:
+        mock_session = _make_session_mock()
+        mock_session.post.return_value = _make_response(status_code=200, body={})
+        captured["session"] = mock_session
+        return mock_session
+
+    with patch("ccai.protocols.uefi.uefiredfishtransport.requests.Session",
+               side_effect=_session_factory):
+        transport = UefiRedfishTransport(credential=credential)
+        transport.connect()
+        try:
+            transport.upload(path="/redfish/v1/UpdateService/upload", file_obj=_io.BytesIO(b"CAPSULE"),
+                             update_parameters={})
+        finally:
+            transport.disconnect()
+
+    call = captured["session"].post.call_args
+    kwargs = call.kwargs
+    url = kwargs["url"] if "url" in kwargs else call.args[0]
+    testbase.assert_true(url.endswith("/redfish/v1/UpdateService/upload"))
+    files = kwargs["files"]
+    testbase.assert_equal(list(files.keys()), ["UpdateParameters", "UpdateFile"])
+    testbase.assert_equal(files["UpdateParameters"], (None, "{}", "application/json"))
+    testbase.assert_equal(files["UpdateFile"][1].read(), b"CAPSULE")
+    return

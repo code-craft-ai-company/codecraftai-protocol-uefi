@@ -126,14 +126,14 @@ def _build_esrt_table(entries: Tuple[EsrtEntry, ...]) -> EsrtTable:
 
 
 def _build_report_entry(capsule_guid: uuid.UUID,
-                        capsule_status: int = 0,
-                        last_attempt_version: int = 2) -> CapsuleReportEntry:
+                        capsule_status: int = 0) -> CapsuleReportEntry:
     """
-        Build a :class:`CapsuleReportEntry` for fixture construction.
+        Build a :class:`CapsuleReportEntry` (UEFI 2.10 sec. 8.5.6.1
+        CapsuleGuid / CapsuleProcessed / CapsuleStatus) for fixture
+        construction.
 
         :param capsule_guid: The capsule GUID the record describes.
         :param capsule_status: The EFI_STATUS value.
-        :param last_attempt_version: The ``LastAttemptVersion`` value.
 
         :returns: A populated :class:`CapsuleReportEntry`.
     """
@@ -141,8 +141,6 @@ def _build_report_entry(capsule_guid: uuid.UUID,
         capsule_guid=capsule_guid,
         capsule_status=capsule_status,
         capsule_processed=True,
-        last_attempt_version=last_attempt_version,
-        last_attempt_status=capsule_status,
     )
     return rtnval
 

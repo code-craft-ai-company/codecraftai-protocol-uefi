@@ -1058,3 +1058,117 @@ def test_reset_passes_aspects() -> None:
 
     testbase.assert_true(agent.calls[0]["aspects"] is custom)
     return
+
+
+# ---------------------------------------------------------------------------
+# EDK2-format output (MYT-582 / MYT-583)
+# ---------------------------------------------------------------------------
+
+def _edk2_dump_hex(data: bytes, indent: int = 2) -> str:
+    """
+        Python port of EDK2 ShellPkg ``DumpHex`` (UefiShellCommandLib.c):
+        ``"%*a%08X: %-48a *%a*"`` with ``-`` after the eighth byte.
+    """
+    lines = []
+    for offset in range(0, len(data), 16):
+        row = data[offset:offset + 16]
+        val = "".join("{:02X}{}".format(b, "-" if i == 7 else " ") for i, b in enumerate(row))
+        asc = "".join(chr(b) if 0x20 <= b < 0x7F else "." for b in row)
+        lines.append("{}{:08X}: {:<48} *{}*".format(" " * indent, offset, val, asc))
+    rtnval = "\r\n".join(lines)
+    return rtnval
+
+_EDK2_BOOT_ORDER = bytes([3, 0, 0, 0, 1, 0, 2, 0, 4, 0, 5, 0])
+_EDK2_DMPSTORE = (
+    "Variable NV+RT+BS '8BE4DF61-93CA-11D2-AA0D-00E098032B8C:BootOrder' DataSize = 0x0C\r\n"
+    + _edk2_dump_hex(_EDK2_BOOT_ORDER) + "\r\n"
+)
+
+def test_dmpstore_parses_edk2_single_line_header_and_dash_rows() -> None:
+    """
+        MYT-583: EDK2 prints the header on one line and DumpHex rows with
+        '-' after the eighth byte.
+    """
+    agent = _FakeUefiAgent()
+    agent.set_response(command="dmpstore BootOrder", status=0, stdout=_EDK2_DMPSTORE, stderr="")
+
+    result = shell_dmpstore(agent=agent, name="BootOrder")
+
+    testbase.assert_equal(len(result.entries), 1)
+    entry = result.entries[0]
+    testbase.assert_equal(entry.name, "BootOrder")
+    testbase.assert_equal(entry.guid, "8BE4DF61-93CA-11D2-AA0D-00E098032B8C")
+    testbase.assert_equal(bytes(entry.data), _EDK2_BOOT_ORDER)
+    testbase.assert_equal(entry.attributes, 0x7)
+    return
+
+def test_dmpstore_parses_guid_name_and_ansi_highlight() -> None:
+    """
+        MYT-583: for GUIDs the shell can name it prints the name
+        (STR_DMPSTORE_HEADER_LINE2); %H/%N highlights arrive as VT100
+        escapes on a serial console.
+    """
+    header = ("Variable \x1b[1m\x1b[37mNV+RT+BS\x1b[0m '\x1b[1mEFIGlobalVariable\x1b[0m:"
+              "\x1b[1mTimeout\x1b[0m' DataSize = 0x02\r\n")
+    stdout = header + _edk2_dump_hex(b"\x05\x00") + "\r\n"
+    agent = _FakeUefiAgent()
+    agent.set_response(command="dmpstore Timeout", status=0, stdout=stdout, stderr="")
+
+    result = shell_dmpstore(agent=agent, name="Timeout")
+
+    testbase.assert_equal(len(result.entries), 1)
+    testbase.assert_equal(result.entries[0].guid, "8BE4DF61-93CA-11D2-AA0D-00E098032B8C")
+    testbase.assert_equal(bytes(result.entries[0].data), b"\x05\x00")
+    return
+
+def test_dmpstore_short_block_raises() -> None:
+    """
+        MYT-583: a block whose rows hold fewer bytes than DataSize is an
+        error, not a silently truncated variable.
+    """
+    stdout = ("Variable NV+RT+BS '8BE4DF61-93CA-11D2-AA0D-00E098032B8C:BootOrder' DataSize = 0x20\r\n"
+              + _edk2_dump_hex(_EDK2_BOOT_ORDER) + "\r\n")
+    agent = _FakeUefiAgent()
+    agent.set_response(command="dmpstore BootOrder", status=0, stdout=stdout, stderr="")
+
+    with testbase.raises(UefiShellError):
+        shell_dmpstore(agent=agent, name="BootOrder")
+    return
+
+def _edk2_ls_row(is_dir: bool, size: int, name: str, attr: str = " ") -> str:
+    """
+        EDK2 Ls.c row: ``"%t %5s %1c % ,L11d  " + name``.
+    """
+    rtnval = "{} {:>5} {:1} {:>11}  {}".format(
+        "10/20/2026  02:21", "<DIR>" if is_dir else "", attr, "{:,}".format(size), name)
+    return rtnval
+
+_EDK2_LS = "\r\n".join([
+    "Directory of: FS0:\\EFI\\",
+    _edk2_ls_row(True, 0, "."),
+    _edk2_ls_row(True, 0, ".."),
+    _edk2_ls_row(True, 0, "BOOT"),
+    _edk2_ls_row(False, 1234567, "shellx64.efi", attr="r"),
+    _edk2_ls_row(False, 42, "My Notes.txt"),
+    "          2 File(s)   1,234,609 bytes",
+    "          3 Dir(s)",
+]) + "\r\n"
+
+def test_ls_parses_edk2_rows() -> None:
+    """
+        MYT-582: EDK2 prints date, time, <DIR>, attribute, comma-grouped
+        size, then the name (which may contain spaces).
+    """
+    agent = _FakeUefiAgent()
+    agent.set_response(command='ls "FS0:\\EFI"', status=0, stdout=_EDK2_LS, stderr="")
+
+    result = shell_ls(agent=agent, path="FS0:\\EFI")
+
+    by_name = {entry.name: entry for entry in result.entries}
+    testbase.assert_equal(sorted(by_name), [".", "..", "BOOT", "My Notes.txt", "shellx64.efi"])
+    testbase.assert_equal(by_name["shellx64.efi"].size, 1234567)
+    testbase.assert_equal(by_name["shellx64.efi"].attributes, "r")
+    testbase.assert_equal(by_name["BOOT"].attributes, "<DIR>")
+    testbase.assert_equal(by_name["My Notes.txt"].date, "10/20/2026")
+    testbase.assert_equal(by_name["My Notes.txt"].time, "02:21")
+    return

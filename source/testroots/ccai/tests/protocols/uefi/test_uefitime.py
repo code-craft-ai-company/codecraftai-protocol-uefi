@@ -171,7 +171,7 @@ class _FakeClockAgent(_FakeUefiAgent):
                 stdout_text = self._clock.strftime("%Y-%m-%d %H:%M:%S.000000+00:00")
                 rtnval = (0, stdout_text, "")
                 return rtnval
-            if command.startswith("sudo hwclock --set --date '"):
+            if command.startswith("sudo env TZ=UTC hwclock --set --date '"):
                 opening = command.index("'")
                 closing = command.rindex("'")
                 iso_str = command[opening + 1:closing]
@@ -610,6 +610,10 @@ def test_set_time_converts_non_utc_to_utc() -> None:
 """
 
 def test_ssh_host_set_time_issues_hwclock_set() -> None:
+    """
+        MYT-586 / D32: hwclock(8) reads --date in the host's local time even
+        with --utc, so the command pins TZ=UTC for the UTC rendering.
+    """
     agent = _FakeUefiAgent(transport_kind="ssh-host")
     svc = TimeServices(agent=agent)
 
@@ -618,7 +622,7 @@ def test_ssh_host_set_time_issues_hwclock_set() -> None:
 
     testbase.assert_equal(len(agent.calls), 1)
     command, _ = agent.calls[0]
-    expected = "sudo hwclock --set --date '2026-04-17 12:34:56' --utc"
+    expected = "sudo env TZ=UTC hwclock --set --date '2026-04-17 12:34:56' --utc"
     testbase.assert_equal(command, expected)
     return
 
@@ -775,4 +779,68 @@ def test_ssh_host_missing_adjtimex_returns_defaults() -> None:
     caps = svc.get_capabilities()
     testbase.assert_equal(caps.resolution_hz, DEFAULT_RTC_RESOLUTION_HZ)
     testbase.assert_equal(caps.accuracy_ppm, DEFAULT_RTC_ACCURACY_PPM)
+    return
+
+
+# ---------------------------------------------------------------------------
+# MYT-585: EDK2 'time' prints no date; 'date' supplies it
+# ---------------------------------------------------------------------------
+
+def _scripted_shell_agent(answers: List[Tuple[str, str]]) -> _FakeUefiAgent:
+    """
+        Serial agent answering ``time`` / ``date`` from a script of
+        ``(expected_command, stdout)`` pairs, in order.
+    """
+    script = list(answers)
+
+    def _responder(command: str, aspects: Any) -> Tuple[int, str, str]:
+        expected, stdout = script.pop(0)
+        testbase.assert_equal(command, expected)
+        rtnval = (0, stdout, "")
+        return rtnval
+
+    rtnval = _FakeUefiAgent(transport_kind="serial", responder=_responder)
+    return rtnval
+
+def test_shell_time_output_without_date_is_understood() -> None:
+    """
+        MYT-585: EDK2 'time' prints "HH:MM:SS (UTC+hh:mm)" and a DST line;
+        it raised "did not match any recognized pattern".
+    """
+    agent = _scripted_shell_agent([
+        ("time", "14:32:07 (UTC+00:00)\r\nDaylight Saving Time: Not Affected\r\n"),
+        ("date", "04/17/2026\r\n"),
+        ("time", "14:32:08 (UTC+00:00)\r\nDaylight Saving Time: Not Affected\r\n"),
+    ])
+    result = TimeServices(agent=agent).get_time()
+    testbase.assert_equal(result, datetime.datetime(2026, 4, 17, 14, 32, 8, tzinfo=datetime.timezone.utc))
+    return
+
+def test_shell_time_applies_the_printed_utc_offset() -> None:
+    """
+        MYT-585: the printed offset was ignored; 10:00 at UTC+02:00 is
+        08:00 UTC.
+    """
+    agent = _scripted_shell_agent([
+        ("time", "10:00:00 (UTC+02:00)"),
+        ("date", "01/02/2030"),
+        ("time", "10:00:00 (UTC+02:00)"),
+    ])
+    result = TimeServices(agent=agent).get_time()
+    testbase.assert_equal(result, datetime.datetime(2030, 1, 2, 8, 0, 0, tzinfo=datetime.timezone.utc))
+    return
+
+def test_shell_time_rereads_date_across_midnight() -> None:
+    """
+        MYT-585: when the clock wraps between the two 'time' reads, the
+        date is read again so it belongs to the second read.
+    """
+    agent = _scripted_shell_agent([
+        ("time", "23:59:59 (LOCAL)"),
+        ("date", "12/31/2029"),
+        ("time", "00:00:01 (LOCAL)"),
+        ("date", "01/01/2030"),
+    ])
+    result = TimeServices(agent=agent).get_time()
+    testbase.assert_equal(result, datetime.datetime(2030, 1, 1, 0, 0, 1, tzinfo=datetime.timezone.utc))
     return

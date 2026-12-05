@@ -35,12 +35,13 @@ import time
 
 from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
-from ccai.errors.exceptions import ConfigurationError
+from ccai.errors.exceptions import ConfigurationError, SemanticError
 
 from ccai.protocols.uefi.uefiaspects import (
     DEFAULT_CMD_ASPECTS,
     UefiCmdAspects,
     VALID_TRANSPORT_KINDS,
+    copy_cmd_aspects,
     resolve_aspects,
 )
 from ccai.protocols.uefi.uefibase import UefiBase
@@ -70,13 +71,20 @@ DEFAULT_REBOOT_COMPLETION_TIMEOUT: int = 300
 DEFAULT_REBOOT_RETRY_INTERVAL: int = 10
 DEFAULT_REBOOT_GRACE_PERIOD: int = 30
 
+# Upper bound, in seconds, on how long the UEFI Shell 'reset' dispatch waits
+# for a prompt.  The target is going down, so no prompt is expected; waiting
+# the full inactivity_timeout would use up the reboot budget before the
+# reconnect poll starts.
+DEFAULT_REBOOT_DISPATCH_TIMEOUT: float = 15.0
+
 DEFAULT_REDFISH_RESET_PATH_TEMPLATE: str = (
     "/redfish/v1/Systems/{system_id}/Actions/ComputerSystem.Reset"
 )
 DEFAULT_REDFISH_RESET_BODY: str = '{"ResetType": "ForceRestart"}'
+# The '{system_id}' token is resolved by UefiRedfishClient.execute from the
+# single member of /redfish/v1/Systems.
 DEFAULT_REDFISH_RESET_COMMAND: str = (
-    "POST " + DEFAULT_REDFISH_RESET_PATH_TEMPLATE.format(system_id="Self")
-    + " " + DEFAULT_REDFISH_RESET_BODY
+    "POST " + DEFAULT_REDFISH_RESET_PATH_TEMPLATE + " " + DEFAULT_REDFISH_RESET_BODY
 )
 
 SHELL_RESET_COMMAND: str = "reset"
@@ -294,7 +302,7 @@ class UefiAgent(UefiBase):
         try:
             client = self._create_client(user=user, aspects=effective)
             status, stdout, stderr = self._run(
-                client=client,
+                runner=client,
                 command=command,
                 exp_status=exp_status,
                 user=user,
@@ -311,6 +319,52 @@ class UefiAgent(UefiBase):
                     )
 
         rtnval = (status, stdout, stderr)
+        return rtnval
+
+    def redfish_upload(self, path: str, file_obj: Any,
+                             update_parameters: Optional[Dict[str, Any]] = None,
+                             user: Optional[str] = None,
+                             aspects: Optional[UefiCmdAspects] = None) -> Dict[str, Any]:
+        """
+            Redfish multipart HTTP push update (``UpdateParameters`` +
+            ``UpdateFile``) on a ``redfish`` agent.  Opens a fresh client,
+            uploads, and closes the client.  The POST is issued once; the
+            transport's aspects govern timeouts and task polling.
+
+            :param path: The UpdateService ``MultipartHttpPushUri``.
+            :param file_obj: Binary file-like object holding the image.
+            :param update_parameters: The ``UpdateParameters`` JSON object.
+            :param user: Optional role name for credential resolution.
+            :param aspects: Optional per-call :class:`UefiCmdAspects`.
+
+            :returns: The JSON response body.
+            :raises: SemanticError, ConnectionError, TimeoutError,
+                     UefiTransportError
+        """
+        if self._transport_kind != "redfish":
+            err_msg_lines = [
+                "UefiAgent.redfish_upload: only available on a 'redfish' agent.",
+                "TRANSPORT_KIND: {!r}".format(self._transport_kind),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise SemanticError(err_msg) from None
+
+        effective = resolve_aspects(passed=aspects, instance_default=self._aspects)
+
+        client: Optional[UefiClient] = None
+        try:
+            client = self._create_client(user=user, aspects=effective)
+            rtnval = client.upload(path=path, file_obj=file_obj,  # type: ignore[attr-defined]
+                                   update_parameters=update_parameters, aspects=effective)
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception as cerr:
+                    self._logger.warning(
+                        "uefi.agent: redfish_upload client close raised; suppressed. EXCEPTION=%r",
+                        cerr,
+                    )
         return rtnval
 
     def reboot(self, aspects: Optional[UefiCmdAspects] = None) -> None:
@@ -345,12 +399,12 @@ class UefiAgent(UefiBase):
         )
 
         reset_command = self._resolve_reset_command()
-        begin = time.time()
+        reset_aspects = self._resolve_reset_dispatch_aspects(aspects=aspects)
 
         try:
             status, stdout, stderr = self.run_cmd(
                 command=reset_command,
-                aspects=aspects,
+                aspects=reset_aspects,
             )
             # Log-only; a clean return here is unusual but possible for
             # ssh-host targets that background the reboot.
@@ -376,12 +430,18 @@ class UefiAgent(UefiBase):
                 cerr,
             )
 
+        # The reboot budget starts once the reset has been dispatched; the
+        # dispatch itself may legitimately wait for a prompt that never comes.
+        begin = time.time()
+
         # Wait a grace period for the target to drop before polling.
         time.sleep(grace_period)
 
         end_time = begin + reboot_timeout
         last_exception: Optional[BaseException] = None
-        while time.time() < end_time:
+        while True:
+            # Always probe at least once, even when the grace period alone
+            # used up the budget.
             try:
                 connected = self.verify_connectivity()
                 if connected:
@@ -393,6 +453,10 @@ class UefiAgent(UefiBase):
                     return
             except Exception as cerr:
                 last_exception = cerr
+
+            if time.time() >= end_time:
+                break
+
             time.sleep(retry_interval)
 
         elapsed_ms = int((time.time() - begin) * 1000)
@@ -619,6 +683,34 @@ class UefiAgent(UefiBase):
         rtnval = self._users[user]
         return rtnval
 
+    def _resolve_reset_dispatch_aspects(self, aspects: Optional[UefiCmdAspects]) -> UefiCmdAspects:
+        """
+            Resolve the aspects used to dispatch the reset command.  For the
+            UEFI Shell transports the prompt wait is capped at
+            :data:`DEFAULT_REBOOT_DISPATCH_TIMEOUT` because the shell does not
+            return to a prompt after ``reset``.
+
+            :param aspects: Optional per-call :class:`UefiCmdAspects`.
+
+            :returns: The aspects to pass to :meth:`run_cmd`.
+        """
+        effective = resolve_aspects(passed=aspects, instance_default=self._aspects)
+
+        if self._transport_kind not in ("serial", "ipmi-sol"):
+            rtnval = effective
+            return rtnval
+
+        if effective.inactivity_timeout <= DEFAULT_REBOOT_DISPATCH_TIMEOUT:
+            rtnval = effective
+            return rtnval
+
+        rtnval = copy_cmd_aspects(
+            effective,
+            inactivity_timeout=DEFAULT_REBOOT_DISPATCH_TIMEOUT,
+            inactivity_interval=min(effective.inactivity_interval, DEFAULT_REBOOT_DISPATCH_TIMEOUT),
+        )
+        return rtnval
+
     def _resolve_reset_command(self) -> str:
         """
             Resolve the transport-native reset command used by
@@ -651,6 +743,7 @@ class UefiAgent(UefiBase):
 
 __all__ = [
     "DEFAULT_REBOOT_COMPLETION_TIMEOUT",
+    "DEFAULT_REBOOT_DISPATCH_TIMEOUT",
     "DEFAULT_REBOOT_GRACE_PERIOD",
     "DEFAULT_REBOOT_RETRY_INTERVAL",
     "DEFAULT_REDFISH_RESET_COMMAND",

@@ -106,6 +106,13 @@ ALG_DIGEST_SIZES: Dict[TpmAlgorithmId, int] = {
 #: :mod:`hashlib` algorithm name for each recognized :class:`TpmAlgorithmId`.
 #: ``SM3_256`` is advisory; not every :mod:`hashlib` build ships a SM3
 #: implementation.
+# hashlib spellings for ALG_HASHLIB_NAMES entries that hashlib names
+# differently.
+_HASHLIB_ALIASES: Dict[str, str] = {"sm3_256": "sm3"}
+
+# TCG PC Client PFP sec. 10.4.5.3 StartupLocality event signature.
+_STARTUP_LOCALITY_SIGNATURE: bytes = b"StartupLocality\x00"
+
 ALG_HASHLIB_NAMES: Dict[TpmAlgorithmId, str] = {
     TpmAlgorithmId.SHA1: "sha1",
     TpmAlgorithmId.SHA256: "sha256",
@@ -535,6 +542,11 @@ class EventLog:
             ``PCR_new = H(PCR_old || digest)`` starting from a zero
             accumulator per touched PCR.
 
+            Per the TCG PC Client Platform Firmware Profile,
+            ``EV_NO_ACTION`` events are not extended (sec. 10.4.1), and a
+            ``StartupLocality`` ``EV_NO_ACTION`` event seeds PCR 0 with the
+            locality in its last byte (sec. 10.4.5.3).
+
             :param algorithm: The :class:`TpmAlgorithmId` whose digests
                               are to be extended.
 
@@ -551,6 +563,10 @@ class EventLog:
             raise UefiError(err_msg) from None
 
         hashlib_name = ALG_HASHLIB_NAMES[algorithm]
+        if hashlib_name not in hashlib.algorithms_available and hashlib_name in _HASHLIB_ALIASES:
+            # ALG_HASHLIB_NAMES doubles as the tpm2-tools bank name
+            # ('sm3_256'); OpenSSL-backed hashlib calls it 'sm3'.
+            hashlib_name = _HASHLIB_ALIASES[hashlib_name]
         digest_size = ALG_DIGEST_SIZES[algorithm]
 
         try:
@@ -570,6 +586,15 @@ class EventLog:
         zero_seed = b"\x00" * digest_size
 
         for event_index, event in enumerate(self._events):
+            if int(event.event_type) == int(EventType.EV_NO_ACTION):
+                event_data = bytes(event.event_data)
+                if (event.pcr_index == 0 and event_data.startswith(_STARTUP_LOCALITY_SIGNATURE)
+                        and len(event_data) > len(_STARTUP_LOCALITY_SIGNATURE)
+                        and 0 not in accumulators):
+                    locality = event_data[len(_STARTUP_LOCALITY_SIGNATURE)]
+                    accumulators[0] = zero_seed[:-1] + bytes([locality])
+                continue
+
             event_digest = event.digest_for(algorithm=algorithm)
             if event_digest is None:
                 # An event that lacks the requested bank is not an error

@@ -66,13 +66,19 @@ __all__ = [
 # Structural constants (UEFI §23.4, §4.6.4, ACPI 6.x, SMBIOS 3.x)
 # ---------------------------------------------------------------------------
 
-ESRT_HEADER_SIZE: int = 0x20
+# UEFI 2.10 sec. 23.4: EFI_SYSTEM_RESOURCE_TABLE header is
+# FwResourceCount (UINT32), FwResourceCountMax (UINT32),
+# FwResourceVersion (UINT64) = 16 bytes; the entries follow directly.
+ESRT_HEADER_SIZE: int = 0x10
 ESRT_ENTRY_SIZE: int = 0x28
 ESRT_EXPECTED_VERSION: int = 1
 
 MAT_HEADER_SIZE: int = 0x10
 MAT_DESCRIPTOR_SIZE_MIN: int = 0x28
 MAT_EXPECTED_VERSION: int = 1
+# UEFI 2.10 sec. 4.6.4: "Present version is 0x00000002" (Reserved became
+# Flags); version 1 tables are still produced by older firmware.
+MAT_SUPPORTED_VERSIONS: Tuple[int, ...] = (1, 2)
 
 SMBIOS_ANCHOR_2X: bytes = b"_SM_"
 SMBIOS_ANCHOR_3X: bytes = b"_SM3_"
@@ -340,6 +346,10 @@ class SmbiosTable:
             version_minor = _unpack_u8(buffer=buffer, offset=0x08)
             declared_length = _unpack_u32_le(buffer=buffer, offset=0x0C)
             structures_offset = 24
+            # DSP0134 sec. 5.2.2: the 64-bit entry point's "Structure
+            # table maximum size" is an upper bound; the actual table may
+            # be shorter and ends at the type 127 structure.
+            length_is_upper_bound = True
         elif buffer.startswith(SMBIOS_ANCHOR_2X):
             # SMBIOS 2.x 31-byte entry point
             if buffer_length < 31:
@@ -352,6 +362,7 @@ class SmbiosTable:
                 raise UefiError(err_msg) from None
 
             anchor_bytes = SMBIOS_ANCHOR_2X
+            length_is_upper_bound = False
             version_major = _unpack_u8(buffer=buffer, offset=0x06)
             version_minor = _unpack_u8(buffer=buffer, offset=0x07)
             declared_length = _unpack_u16_le(buffer=buffer, offset=0x16)
@@ -366,7 +377,7 @@ class SmbiosTable:
             raise UefiError(err_msg) from None
 
         stream_end = structures_offset + declared_length
-        if buffer_length < stream_end:
+        if buffer_length < stream_end and not length_is_upper_bound:
             err_msg_lines = [
                 "SmbiosTable.from_bytes: structure stream is shorter than declared length.",
                 "EXPECTED: at least {} bytes".format(stream_end),
@@ -375,8 +386,17 @@ class SmbiosTable:
             err_msg = os.linesep.join(err_msg_lines)
             raise UefiError(err_msg) from None
 
-        stream = buffer[structures_offset:stream_end]
+        stream = buffer[structures_offset:min(stream_end, buffer_length)]
         parsed_structures = _parse_smbios_stream(stream=stream)
+
+        if length_is_upper_bound and (len(parsed_structures) == 0 or parsed_structures[-1].structure_type != 0x7F):
+            err_msg_lines = [
+                "SmbiosTable.from_bytes: no end-of-table (type 127) structure within the SMBIOS 3.x table.",
+                "MAXIMUM_SIZE: {}".format(declared_length),
+                "OBSERVED: {} bytes".format(len(stream)),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiError(err_msg) from None
 
         rtnval = cls(
             anchor=anchor_bytes,
@@ -681,17 +701,20 @@ class MemoryAttributesTable:
     """
         Parsed ``EFI_MEMORY_ATTRIBUTES_TABLE`` per UEFI §4.6.4.
 
-        :ivar version: Table version (must be 1).
+        :ivar version: Table version (1 or 2).
         :ivar number_of_entries: Declared entry count.
         :ivar descriptor_size: Size in bytes of each descriptor record
                                (never smaller than
                                :data:`MAT_DESCRIPTOR_SIZE_MIN`).
         :ivar entries: Tuple of parsed :class:`MemoryAttributesEntry`.
+        :ivar flags: The version 2 ``Flags`` field (offset 0x0C; reserved
+                     and zero in version 1).
     """
     version: int
     number_of_entries: int
     descriptor_size: int
     entries: Tuple[MemoryAttributesEntry, ...]
+    flags: int = 0
 
     @classmethod
     def from_bytes(cls, buf: bytes) -> "MemoryAttributesTable":
@@ -716,10 +739,10 @@ class MemoryAttributesTable:
             raise UefiError(err_msg) from None
 
         version = _unpack_u32_le(buffer=buffer, offset=0x00)
-        if version != MAT_EXPECTED_VERSION:
+        if version not in MAT_SUPPORTED_VERSIONS:
             err_msg_lines = [
                 "MemoryAttributesTable.from_bytes: unsupported Version.",
-                "EXPECTED: 0x{:X}".format(MAT_EXPECTED_VERSION),
+                "EXPECTED: one of {}".format(", ".join("0x{:X}".format(v) for v in MAT_SUPPORTED_VERSIONS)),
                 "OBSERVED: 0x{:X}".format(version),
             ]
             err_msg = os.linesep.join(err_msg_lines)
@@ -760,6 +783,7 @@ class MemoryAttributesTable:
             number_of_entries=number_of_entries,
             descriptor_size=descriptor_size,
             entries=tuple(parsed_entries),
+            flags=_unpack_u32_le(buffer=buffer, offset=0x0C),
         )
         return rtnval
 
@@ -845,8 +869,10 @@ class SystemTables:
         """
             Read the EFI System Resource Table.
 
-            * ``ssh-host`` — assembles a synthetic ESRT blob from the
-              per-entry files under ``/sys/firmware/efi/esrt/entries/``.
+            * ``ssh-host`` — unsupported: Linux exports the ESRT only as
+              per-entry attribute files
+              (Documentation/ABI/testing/sysfs-firmware-efi-esrt), not as
+              the raw table.
             * ``serial`` / ``ipmi-sol`` — issues ``dmpstore`` for the
               ``EFI_SYSTEM_RESOURCE_TABLE`` variable and decodes its hex
               data.
@@ -861,7 +887,12 @@ class SystemTables:
         effective = resolve_aspects(passed=aspects, instance_default=self._aspects)
 
         if self._transport_kind == "ssh-host":
-            raw = self._read_esrt_ssh_host(aspects=effective)
+            err_msg = self._unsupported_message(
+                operation="read_esrt",
+                reason="Linux sysfs exports ESRT entries as attribute files, not the raw table "
+                       "(there is no /sys/firmware/efi/esrt/table).",
+            )
+            raise UefiError(err_msg) from None
         elif self._transport_kind in ("serial", "ipmi-sol"):
             raw = self._read_esrt_shell(aspects=effective)
         elif self._transport_kind == "redfish":
@@ -911,7 +942,8 @@ class SystemTables:
         """
             Read the ACPI RSDP.
 
-            * ``ssh-host`` — reads ``/sys/firmware/acpi/tables/RSDP``.
+            * ``ssh-host`` — unsupported: Linux exports the ACPI SDTs
+              under ``/sys/firmware/acpi/tables/`` but not the RSDP.
             * ``serial`` / ``ipmi-sol`` / ``redfish`` — not implemented.
 
             :param aspects: Optional per-call :class:`UefiCmdAspects`.
@@ -922,7 +954,11 @@ class SystemTables:
         effective = resolve_aspects(passed=aspects, instance_default=self._aspects)
 
         if self._transport_kind == "ssh-host":
-            raw = self._read_acpi_rsdp_ssh_host(aspects=effective)
+            err_msg = self._unsupported_message(
+                operation="read_acpi_rsdp",
+                reason="Linux sysfs does not export the RSDP (/sys/firmware/acpi/tables holds the SDTs only).",
+            )
+            raise UefiError(err_msg) from None
         elif self._transport_kind in ("serial", "ipmi-sol", "redfish"):
             err_msg = self._unsupported_message(operation="read_acpi_rsdp")
             raise UefiError(err_msg) from None
@@ -938,9 +974,8 @@ class SystemTables:
         """
             Read the ``EFI_MEMORY_ATTRIBUTES_TABLE``.
 
-            * ``ssh-host`` — reads
-              ``/sys/firmware/efi/tables/MemoryAttributesTable`` when
-              exported, otherwise raises :class:`UefiError`.
+            * ``ssh-host`` — unsupported: Linux does not export the MAT
+              in sysfs.
             * ``serial`` / ``ipmi-sol`` — not implemented in this facade
               (the Shell ``memmap`` output is not structurally identical
               to the §4.6.4 layout and requires a separate decoder).
@@ -954,7 +989,11 @@ class SystemTables:
         effective = resolve_aspects(passed=aspects, instance_default=self._aspects)
 
         if self._transport_kind == "ssh-host":
-            raw = self._read_mat_ssh_host(aspects=effective)
+            err_msg = self._unsupported_message(
+                operation="read_memory_attributes_table",
+                reason="Linux sysfs does not export the EFI Memory Attributes Table.",
+            )
+            raise UefiError(err_msg) from None
         elif self._transport_kind in ("serial", "ipmi-sol", "redfish"):
             err_msg = self._unsupported_message(operation="read_memory_attributes_table")
             raise UefiError(err_msg) from None
@@ -968,28 +1007,6 @@ class SystemTables:
     # ------------------------------------------------------------------
     # SSH-to-host transport backends
     # ------------------------------------------------------------------
-
-    def _read_esrt_ssh_host(self, aspects: UefiCmdAspects) -> bytes:
-        """
-            Fetch and repack the ESRT from ``/sys/firmware/efi/esrt/``.
-
-            The Linux esrt sysfs tree exports one directory per resource
-            entry.  This helper fetches a canonical hex-encoded serialized
-            blob via ``xxd``-style commands.
-
-            :param aspects: The effective aspects for the call.
-
-            :returns: The raw ESRT bytes.
-            :raises: UefiError
-        """
-        # Fetch the packed ESRT blob if the target exposes one, falling
-        # back to assembling it from the per-entry files is out of scope
-        # for the facade; callers needing sysfs reassembly go through the
-        # dedicated loader.
-        path = "/sys/firmware/efi/esrt/table"
-        rtnval = self._fetch_hex_file(path=path, aspects=aspects,
-                                      operation="read_esrt")
-        return rtnval
 
     def _read_smbios_ssh_host(self, aspects: UefiCmdAspects) -> bytes:
         """
@@ -1013,40 +1030,6 @@ class SystemTables:
         )
 
         rtnval = entry_point + dmi_blob
-        return rtnval
-
-    def _read_acpi_rsdp_ssh_host(self, aspects: UefiCmdAspects) -> bytes:
-        """
-            Fetch the ACPI RSDP from ``/sys/firmware/acpi/tables/RSDP``.
-
-            :param aspects: The effective aspects for the call.
-
-            :returns: The raw RSDP bytes.
-            :raises: UefiError
-        """
-        path = "/sys/firmware/acpi/tables/RSDP"
-        rtnval = self._fetch_hex_file(path=path, aspects=aspects,
-                                      operation="read_acpi_rsdp")
-        return rtnval
-
-    def _read_mat_ssh_host(self, aspects: UefiCmdAspects) -> bytes:
-        """
-            Fetch the Memory Attributes Table from a pre-exported sysfs
-            path.  Most distributions do not export this table; callers
-            that need it typically rely on a pre-boot capture.  The path
-            used here is the conventional location; a missing file surfaces
-            as :class:`UefiError`.
-
-            :param aspects: The effective aspects for the call.
-
-            :returns: The raw MAT bytes.
-            :raises: UefiError
-        """
-        path = "/sys/firmware/efi/tables/MemoryAttributesTable"
-        rtnval = self._fetch_hex_file(
-            path=path, aspects=aspects,
-            operation="read_memory_attributes_table",
-        )
         return rtnval
 
     def _fetch_hex_file(self, path: str, aspects: UefiCmdAspects,
@@ -1181,20 +1164,23 @@ class SystemTables:
     # Error message helpers
     # ------------------------------------------------------------------
 
-    def _unsupported_message(self, operation: str) -> str:
+    def _unsupported_message(self, operation: str, reason: Optional[str] = None) -> str:
         """
             Build a "not supported on <transport_kind>" message suitable
             for :class:`UefiError`.
 
             :param operation: The public operation name.
+            :param reason: Optional explanation line.
 
             :returns: A joined multi-line error string.
         """
         err_msg_lines = [
             "SystemTables.{}: operation not supported on the bound transport.".format(operation),
             "TRANSPORT_KIND: {!r}".format(self._transport_kind),
-            "HINT: choose a transport that exposes this table.",
         ]
+        if reason is not None:
+            err_msg_lines.append("REASON: {}".format(reason))
+        err_msg_lines.append("HINT: choose a transport that exposes this table.")
         rtnval = os.linesep.join(err_msg_lines)
         return rtnval
 

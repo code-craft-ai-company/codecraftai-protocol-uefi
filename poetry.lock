@@ -312,14 +312,14 @@ files = [
 
 [[package]]
 name = "codecraftai-arcli"
-version = "1.2.1"
+version = "1.3.0"
 description = "Advanced Re-Usable Commandline Interface Framework"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["dev"]
 files = [
-    {file = "codecraftai_arcli-1.2.1-py3-none-any.whl", hash = "sha256:3ee1f622a50c64feb5b79814ebceae94d7b22ac821fbae2960406abd9bcbd207"},
-    {file = "codecraftai_arcli-1.2.1.tar.gz", hash = "sha256:c606b8604ce11c0b8d92d03f42125f1f0afcad003adfc97d6f86d622331cac4c"},
+    {file = "codecraftai_arcli-1.3.0-py3-none-any.whl", hash = "sha256:e00b6bac97d0a08ea1882540b3a42a3a3458f895d4c644bba898671eb0d33ec7"},
+    {file = "codecraftai_arcli-1.3.0.tar.gz", hash = "sha256:b9b8d9b2c4723c0d6eae1877539b1c4ff07d62d10951b62599547dcc8bbddbc9"},
 ]
 
 [package.dependencies]
@@ -328,14 +328,14 @@ pyyaml = ">=6.0.2,<7.0.0"
 
 [[package]]
 name = "codecraftai-credentials"
-version = "1.2.1"
+version = "1.3.0"
 description = "Code Craft AI - Credentials Package"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 files = [
-    {file = "codecraftai_credentials-1.2.1-py3-none-any.whl", hash = "sha256:ffd3fe1101ca5f44fa310c6f9ecb81b476c25a73fa11f33c27593de0114f086e"},
-    {file = "codecraftai_credentials-1.2.1.tar.gz", hash = "sha256:89163b8726b74aa31f9719d723754caf6a3933a05ed2d5359b343b652d7f480c"},
+    {file = "codecraftai_credentials-1.3.0-py3-none-any.whl", hash = "sha256:eab233d25d4971a9c85f49670bd053999d0629de21e11d783c3129d446d39986"},
+    {file = "codecraftai_credentials-1.3.0.tar.gz", hash = "sha256:41483fcfd90d8d8d5b77199742ef485f69c38a0d8642f479667fa8fc5f22a1e7"},
 ]
 
 [package.dependencies]
@@ -343,26 +343,26 @@ codecraftai-foundations = ">=1.0.0,<2.0.0"
 
 [[package]]
 name = "codecraftai-extension"
-version = "1.3.1"
+version = "1.3.2"
 description = "Code Craft AI - Extension Package"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["dev"]
 files = [
-    {file = "codecraftai_extension-1.3.1-py3-none-any.whl", hash = "sha256:fb80ca97bd2304ad8632c23977bf59e4905092cecf50fc4316b7a13e1299daae"},
-    {file = "codecraftai_extension-1.3.1.tar.gz", hash = "sha256:ca49c7b858102a5bfc40a799f085063c9baaa5f42eebb122e3b2e40993ea312b"},
+    {file = "codecraftai_extension-1.3.2-py3-none-any.whl", hash = "sha256:0efcfaf16d552730b6458d4e5f353ff20a7d44e0d7f049563d4003094622315e"},
+    {file = "codecraftai_extension-1.3.2.tar.gz", hash = "sha256:6172a35aa5dc82df158c3a228794b27191390c8b810b9315cd403d88821e6730"},
 ]
 
 [[package]]
 name = "codecraftai-foundations"
-version = "1.2.1"
+version = "1.3.0"
 description = "Code Craft AI - Foundations Package"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main", "dev"]
 files = [
-    {file = "codecraftai_foundations-1.2.1-py3-none-any.whl", hash = "sha256:356854e3e41bced216362ac3beb811547f427106efd703fce29ee7eed03d8ec8"},
-    {file = "codecraftai_foundations-1.2.1.tar.gz", hash = "sha256:368e635cb1026f442dd155b813191a3e9f916c852595c6da19a68a853f6d2e55"},
+    {file = "codecraftai_foundations-1.3.0-py3-none-any.whl", hash = "sha256:62cfa130db696b116887fd40b9e34b64747e0af7c1d7b7e43255048d3d6f1a66"},
+    {file = "codecraftai_foundations-1.3.0.tar.gz", hash = "sha256:34483711ae1c6c50814e06f33f8a4c75004714469ad6cacacb0d84637edda70d"},
 ]
 
 [[package]]
@@ -382,34 +382,36 @@ codecraftai-this-app = ">=1.0.0,<2.0.0"
 
 [[package]]
 name = "codecraftai-testbase"
-version = "1.3.1"
+version = "1.4.2"
 description = "Code Craft AI - TestBase"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["dev"]
 files = [
-    {file = "codecraftai_testbase-1.3.1-py3-none-any.whl", hash = "sha256:fa48312b8a352cac9c8b787838752d8a2094c81bf382a6b8cc2ff572f5666ba6"},
-    {file = "codecraftai_testbase-1.3.1.tar.gz", hash = "sha256:91a686ab28eeefcbf452ff12ea9bebb63cb9f4a8b2fced5dcfe1fe51e4082127"},
+    {file = "codecraftai_testbase-1.4.2-py3-none-any.whl", hash = "sha256:ef1804b77054f17e0f796d30d38efca0bd8975e9c7b79ea174e47e8c45701f5d"},
+    {file = "codecraftai_testbase-1.4.2.tar.gz", hash = "sha256:0f52328314fa3aa25e66f238485fb6e94fc4ecc9c407739b8fe8033d2821cce8"},
 ]
 
 [package.dependencies]
 codecraftai-arcli = ">=1.0.0,<2.0.0"
+codecraftai-extension = ">=1.0.0,<2.0.0"
 codecraftai-foundations = ">=1.0.0,<2.0.0"
 codecraftai-runtime = ">=1.0.0,<2.0.0"
 codecraftai-this-app = ">=1.0.0,<2.0.0"
 codecraftai-xmodules = ">=1.0.0,<2.0.0"
+debugpy = ">=1.8.14,<2.0.0"
 pyyaml = ">=6.0.2,<7.0.0"
 
 [[package]]
 name = "codecraftai-this-app"
-version = "1.4.1"
+version = "1.5.0"
 description = "Code Craft AI - This-App"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["dev"]
 files = [
-    {file = "codecraftai_this_app-1.4.1-py3-none-any.whl", hash = "sha256:87e255f54ef302e92fc719ffba825435594182e376d54139acffcb73f9afa3d9"},
-    {file = "codecraftai_this_app-1.4.1.tar.gz", hash = "sha256:073622f2ad9ad236cfaf80eebba9d1b212990ce4f49009f4c5e3c9cb421c3881"},
+    {file = "codecraftai_this_app-1.5.0-py3-none-any.whl", hash = "sha256:51b930b908c73eabf2e18338d861906b3eed43cb05a923e66e8520540f16e6f3"},
+    {file = "codecraftai_this_app-1.5.0.tar.gz", hash = "sha256:60d48e78f038e50e9165ad74aeebea112ea43865a03d6907eb3edf904f9cc598"},
 ]
 
 [package.dependencies]
@@ -419,14 +421,14 @@ codecraftai-xmodules = ">=1.0.0,<2.0.0"
 
 [[package]]
 name = "codecraftai-xmodules"
-version = "1.3.1"
+version = "1.4.1"
 description = "Code Craft AI - Python Extension Modules"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main", "dev"]
 files = [
-    {file = "codecraftai_xmodules-1.3.1-py3-none-any.whl", hash = "sha256:c1450a52356d119137d5c10a9a2258b2d32386ba32f9e012782b1b2141f6bdda"},
-    {file = "codecraftai_xmodules-1.3.1.tar.gz", hash = "sha256:19bd4295bdad20396986f8d6211a99293a50f835e46b8284ea84ecc24b536cf6"},
+    {file = "codecraftai_xmodules-1.4.1-py3-none-any.whl", hash = "sha256:bead764e734ece9d9a6a34b22644bcdeb5bafe929899ccf953212eed0fff4565"},
+    {file = "codecraftai_xmodules-1.4.1.tar.gz", hash = "sha256:e8d1c54a4219bdaeefee52a09cbd8b3b7748f076b61a7d6bd76b9bb9dea074f1"},
 ]
 
 [package.dependencies]
@@ -728,4 +730,4 @@ signing = ["cryptography"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<4.0"
-content-hash = "c6ecaf508086b26d8ca4fdee22ce544f0aa6a91e98dcef35cdd34c8b4f0b3736"
+content-hash = "0ef6a49dcc11d25729024274a2be12d01aa79e111bc4d604b14f1fb4cfb85e6b"

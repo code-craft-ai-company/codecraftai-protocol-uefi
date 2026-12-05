@@ -61,6 +61,7 @@ from ccai.protocols.uefi.uefilogging import (
     get_uefi_logger,
 )
 from ccai.protocols.uefi.uefivariables import (
+    EFI_NOT_FOUND,
     UefiVariable,
     UefiVariableAttributes,
     VariableStore,
@@ -354,14 +355,18 @@ class SecureBootState:
 
         :ivar secure_boot: ``True`` when ``SecureBoot == 1`` (enforcing).
         :ivar setup_mode: ``True`` when ``SetupMode == 1``.
-        :ivar audit_mode: ``True`` when ``AuditMode == 1``.
-        :ivar deployed_mode: ``True`` when ``DeployedMode == 1``.
+        :ivar audit_mode: ``True`` when ``AuditMode == 1``; ``None`` when
+                          the firmware does not implement ``AuditMode``
+                          (EDK2 / OVMF-derived firmware does not).
+        :ivar deployed_mode: ``True`` when ``DeployedMode == 1``; ``None``
+                             when the firmware does not implement
+                             ``DeployedMode``.
         :ivar mode: The derived high-level :class:`SecureBootMode`.
     """
     secure_boot: bool
     setup_mode: bool
-    audit_mode: bool
-    deployed_mode: bool
+    audit_mode: Optional[bool]
+    deployed_mode: Optional[bool]
     mode: SecureBootMode
 
 
@@ -376,6 +381,13 @@ _SECURE_BOOT_VARIABLE_NAME: str = "SecureBoot"
 _SETUP_MODE_VARIABLE_NAME: str = "SetupMode"
 _AUDIT_MODE_VARIABLE_NAME: str = "AuditMode"
 _DEPLOYED_MODE_VARIABLE_NAME: str = "DeployedMode"
+
+# UEFI 2.10 ch. 32.3 does not promise these two; firmware that lacks them
+# (EDK2 AuthVariableLib never creates them) reports them as absent.
+_OPTIONAL_MODE_VARIABLES: Tuple[str, ...] = (
+    _AUDIT_MODE_VARIABLE_NAME,
+    _DEPLOYED_MODE_VARIABLE_NAME,
+)
 
 _SECURE_BOOT_MODE_VARIABLES: Tuple[str, ...] = (
     _SECURE_BOOT_VARIABLE_NAME,
@@ -530,15 +542,18 @@ def _decode_mode_flag(variable: UefiVariable, variable_name: str) -> bool:
     return rtnval
 
 
-def _derive_mode(setup_mode: bool, audit_mode: bool, deployed_mode: bool) -> SecureBootMode:
+def _derive_mode(setup_mode: bool, audit_mode: Optional[bool],
+                 deployed_mode: Optional[bool]) -> SecureBootMode:
     """
         Derive the high-level :class:`SecureBootMode` from the three
         mode flags.  Precedence order is ``SETUP`` > ``AUDIT`` >
         ``DEPLOYED`` > ``USER``.
 
         :param setup_mode: Decoded ``SetupMode`` flag.
-        :param audit_mode: Decoded ``AuditMode`` flag.
-        :param deployed_mode: Decoded ``DeployedMode`` flag.
+        :param audit_mode: Decoded ``AuditMode`` flag; ``None`` (not
+                           implemented) counts as not set.
+        :param deployed_mode: Decoded ``DeployedMode`` flag; ``None`` (not
+                              implemented) counts as not set.
 
         :returns: The derived :class:`SecureBootMode`.
     """
@@ -546,11 +561,11 @@ def _derive_mode(setup_mode: bool, audit_mode: bool, deployed_mode: bool) -> Sec
         rtnval = SecureBootMode.SETUP
         return rtnval
 
-    if audit_mode:
+    if audit_mode is True:
         rtnval = SecureBootMode.AUDIT
         return rtnval
 
-    if deployed_mode:
+    if deployed_mode is True:
         rtnval = SecureBootMode.DEPLOYED
         return rtnval
 
@@ -655,7 +670,9 @@ class SecureBootManager:
     def read_state(self, aspects: Optional[UefiCmdAspects] = None) -> SecureBootState:
         """
             Read the four Secure Boot mode variables and return a
-            :class:`SecureBootState` snapshot.
+            :class:`SecureBootState` snapshot.  ``SecureBoot`` and
+            ``SetupMode`` are required; an absent (``EFI_NOT_FOUND``)
+            ``AuditMode`` / ``DeployedMode`` is reported as ``None``.
 
             :param aspects: Optional per-call aspects override.
 
@@ -664,7 +681,7 @@ class SecureBootManager:
         """
         effective = resolve_aspects(passed=aspects, instance_default=self._aspects)
 
-        decoded: Dict[str, bool] = {}
+        decoded: Dict[str, Optional[bool]] = {}
         for variable_name in _SECURE_BOOT_MODE_VARIABLES:
             try:
                 record = self._variable_store.get_variable(
@@ -673,6 +690,10 @@ class SecureBootManager:
                     aspects=effective,
                 )
             except UefiVariableError as verr:
+                if variable_name in _OPTIONAL_MODE_VARIABLES and verr.efi_status == EFI_NOT_FOUND:
+                    # Not implemented by this firmware (MYT-581).
+                    decoded[variable_name] = None
+                    continue
                 err_msg_lines = [
                     "read_state: failed to read a required Secure Boot variable.",
                     "VARIABLE: {}".format(variable_name),
@@ -686,8 +707,8 @@ class SecureBootManager:
                 variable=record, variable_name=variable_name,
             )
 
-        secure_boot = decoded[_SECURE_BOOT_VARIABLE_NAME]
-        setup_mode = decoded[_SETUP_MODE_VARIABLE_NAME]
+        secure_boot = bool(decoded[_SECURE_BOOT_VARIABLE_NAME])
+        setup_mode = bool(decoded[_SETUP_MODE_VARIABLE_NAME])
         audit_mode = decoded[_AUDIT_MODE_VARIABLE_NAME]
         deployed_mode = decoded[_DEPLOYED_MODE_VARIABLE_NAME]
 

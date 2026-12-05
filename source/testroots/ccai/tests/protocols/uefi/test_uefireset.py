@@ -30,6 +30,7 @@ from unittest.mock import patch
 
 from ccai.protocols.uefi import uefireset
 from ccai.protocols.uefi.uefiaspects import UefiCmdAspects
+from ccai.protocols.uefi.uefiexceptions import UefiError
 from ccai.protocols.uefi.uefireset import (
     ResetFailedError,
     ResetKind,
@@ -293,23 +294,26 @@ def test_ipmi_sol_transport_uses_shell_dispatch() -> None:
     testbase.assert_equal(agent.run_cmd_calls[0]["command"], "reset -w")
     return
 
-def test_platform_specific_with_payload_appends_hex() -> None:
+def test_platform_specific_on_shell_raises() -> None:
     """
-        PLATFORM_SPECIFIC with a payload appends the hex encoding.
+        MYT-393 / D32: the UEFI Shell ``reset`` command (UEFI Shell 2.2,
+        EDK2 ShellPkg Reset.c) has -w / -c / -s only; PLATFORM_SPECIFIC
+        was sent as ``reset -s`` (a shutdown).  It now raises UefiError and
+        nothing is sent.
     """
-    agent = _FakeUefiAgent(transport_kind="serial")
-    agent.verify_sequence = [True]
-    reset = _build_reset(agent=agent)
-    payload = b"\x01\x02\xab"
+    for transport_kind in ("serial", "ipmi-sol"):
+        agent = _FakeUefiAgent(transport_kind=transport_kind)
+        agent.verify_sequence = [True]
+        reset = _build_reset(agent=agent)
 
-    with patch.object(uefireset.time, "sleep"):
-        reset.reset(
-            kind=ResetKind.PLATFORM_SPECIFIC,
-            platform_specific_data=payload,
-        )
+        with patch.object(uefireset.time, "sleep"):
+            with testbase.raises(UefiError):
+                reset.reset(
+                    kind=ResetKind.PLATFORM_SPECIFIC,
+                    platform_specific_data=b"\x01\x02\xab",
+                )
 
-    testbase.assert_equal(len(agent.run_cmd_calls), 1)
-    testbase.assert_equal(agent.run_cmd_calls[0]["command"], "reset -s 0102ab")
+        testbase.assert_equal(len(agent.run_cmd_calls), 0)
     return
 
 
@@ -624,4 +628,46 @@ def test_custom_aspects_forwarded_to_run_cmd() -> None:
         reset.reset(kind=ResetKind.WARM, aspects=per_call_aspects)
 
     testbase.assert_true(agent.run_cmd_calls[0]["aspects"] is per_call_aspects)
+    return
+
+
+# ---------------------------------------------------------------------------
+# MYT-393: a shutdown does not wait for a reconnect
+# ---------------------------------------------------------------------------
+
+def test_shutdown_does_not_wait_for_reconnect() -> None:
+    """
+        MYT-393: after SHUTDOWN the target stays off; the facade must not
+        poll verify_connectivity until the completion timeout and then
+        report a failed reset.
+    """
+    for transport_kind in ("serial", "ssh-host", "redfish"):
+        agent = _FakeUefiAgent(transport_kind=transport_kind)
+        agent.verify_sequence = [False, False, False]
+        reset = _build_reset(agent=agent)
+
+        with patch.object(uefireset.time, "sleep"):
+            reset.reset(kind=ResetKind.SHUTDOWN)
+
+        testbase.assert_equal(agent.verify_calls, 0)
+    return
+
+def test_redfish_reset_without_system_id_uses_resolvable_token() -> None:
+    """
+        MYT-068 / D20: without an agent ``system_id`` the reset path
+        carries the ``{system_id}`` token that UefiRedfishClient resolves
+        from /redfish/v1/Systems (the former literal 'Self' is not a
+        member id on most BMCs).
+    """
+    agent = _FakeUefiAgent(transport_kind="redfish")
+    del agent.system_id
+    agent.verify_sequence = [True]
+    reset = _build_reset(agent=agent)
+
+    with patch.object(uefireset.time, "sleep"):
+        reset.reset(kind=ResetKind.WARM)
+
+    command = agent.run_cmd_calls[0]["command"]
+    testbase.assert_true(command.startswith(
+        "POST /redfish/v1/Systems/{system_id}/Actions/ComputerSystem.Reset "))
     return

@@ -27,6 +27,7 @@ __credits__ = []
 
 
 import collections
+import json
 import os
 import time
 
@@ -292,7 +293,8 @@ class UefiRedfishTransport:
             delete_url = self._resolve_url(path=self._session_uri)
             try:
                 headers = self._build_headers(extra=None, has_body=False)
-                self._session.delete(delete_url, headers=headers, verify=self._verify)
+                self._session.delete(delete_url, headers=headers, verify=self._verify,
+                                     timeout=self._request_timeout(effective=None))
             except Exception as xcpt:
                 self._logger.warning(
                     "Redfish session DELETE failed during disconnect: %s: %s",
@@ -488,17 +490,61 @@ class UefiRedfishTransport:
         )
         return rtnval
 
+    def request(self, method: str, path: str,
+                      body: Optional[Dict[str, Any]] = None,
+                      aspects: Optional[UefiCmdAspects] = None) -> Tuple[int, Dict[str, Any]]:
+        """
+            Issue one request and return the final HTTP status code together
+            with the decoded body.  Unlike :meth:`get` / :meth:`post` /
+            :meth:`patch` / :meth:`delete`, a final non-success status is
+            returned to the caller rather than raised, so command-style
+            callers (``UefiRedfishClient.execute``) can report the HTTP
+            status as the command status.  401 renewal, ETag caching and
+            ``202 Accepted`` TaskMonitor polling behave as for the verbs.
+
+            :param method: ``GET``, ``POST``, ``PATCH`` or ``DELETE``.
+            :param path: The Redfish resource path or a full URL.
+            :param body: Optional JSON body dict (POST / PATCH).
+            :param aspects: Optional per-call aspects.
+
+            :returns: ``(status_code, body)``.
+            :raises: SemanticError, UefiTransportError, TimeoutError
+        """
+        effective = resolve_aspects(passed=aspects, instance_default=self._aspects)
+        method_upper = method.upper()
+        self._require_connected(method_name="request")
+
+        url = self._resolve_url(path=path)
+        if method_upper != "GET":
+            self._evict_etag(url=url)
+
+        rtnval = self._execute_request_with_status(
+            method=method_upper,
+            url=url,
+            body=body,
+            files=None,
+            effective=effective,
+            raise_on_error=False,
+        )
+        return rtnval
+
     def upload(self, path: str, file_obj: BinaryIO,
-                     aspects: Optional[UefiCmdAspects] = None) -> Dict[str, Any]:
+                     aspects: Optional[UefiCmdAspects] = None,
+                     update_parameters: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
             Issue a multipart/form-data POST suitable for Redfish capsule
             upload.  Streams ``file_obj`` from disk rather than loading the
             full payload into memory.  Handles 401 auto-renewal and
             ``202 Accepted`` TaskMonitor polling.
 
-            :param path: The Redfish upload endpoint path.
-            :param file_obj: A binary file-like object opened for reading.
+            :param path: The Redfish upload endpoint path (the
+                         UpdateService ``MultipartHttpPushUri``).
+            :param file_obj: A binary file-like object opened for reading;
+                             sent as the ``UpdateFile`` part.
             :param aspects: Optional per-call aspects.
+            :param update_parameters: When given, sent first as the
+                                      ``UpdateParameters`` JSON part
+                                      (DSP0266 multipart HTTP push update).
 
             :returns: The JSON-decoded response body as a dict.
             :raises: SemanticError, UefiTransportError, TimeoutError
@@ -509,9 +555,12 @@ class UefiRedfishTransport:
         url = self._resolve_url(path=path)
         self._evict_etag(url=url)
 
-        files_payload: Dict[str, Any] = {
-            "UpdateFile": ("capsule.bin", file_obj, "application/octet-stream"),
-        }
+        files_payload: Dict[str, Any] = {}
+        if update_parameters is not None:
+            files_payload["UpdateParameters"] = (
+                None, json.dumps(update_parameters, sort_keys=True), "application/json",
+            )
+        files_payload["UpdateFile"] = ("capsule.bin", file_obj, "application/octet-stream")
 
         rtnval = self._execute_request(
             method="POST",
@@ -599,12 +648,21 @@ class UefiRedfishTransport:
         }
         headers = self._build_headers(extra=None, has_body=True)
 
-        response = self._session.post(
-            login_url,
-            json=body,
-            headers=headers,
-            verify=self._verify,
-        )
+        try:
+            response = self._session.post(
+                login_url,
+                json=body,
+                headers=headers,
+                verify=self._verify,
+                timeout=self._request_timeout(effective=None),
+            )
+        except requests.exceptions.Timeout as terr:
+            err_msg_lines = [
+                "Redfish session login timed out.",
+                "URL: {}".format(login_url),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise TimeoutError(err_msg) from terr
 
         status_code = response.status_code
         if status_code < 200 or status_code >= 300:
@@ -667,6 +725,20 @@ class UefiRedfishTransport:
 
         return headers
 
+    def _request_timeout(self, effective: Optional[UefiCmdAspects]) -> Tuple[float, float]:
+        """
+            Build the ``timeout=(connect, read)`` tuple passed to every
+            :mod:`requests` call.  Without it a request can block forever.
+
+            :param effective: The aspects of the call, or ``None`` for the
+                              instance default.
+
+            :returns: ``(connection_timeout, inactivity_timeout)`` in seconds.
+        """
+        resolved = effective if effective is not None else self._aspects
+        rtnval = (float(resolved.connection_timeout), float(resolved.inactivity_timeout))
+        return rtnval
+
     def _resolve_url(self, path: str) -> str:
         """
             Combine the base URL and a relative path into an absolute URL.
@@ -722,20 +794,49 @@ class UefiRedfishTransport:
             :returns: The decoded response body, or the cached body on 304.
             :raises: UefiTransportError, TimeoutError
         """
-        response = self._send_once(method=method, url=url, body=body, files=files)
+        _status, rtnval = self._execute_request_with_status(
+            method=method, url=url, body=body, files=files,
+            effective=effective, raise_on_error=True,
+        )
+        return rtnval
+
+    def _execute_request_with_status(self, method: str, url: str,
+                                           body: Optional[Dict[str, Any]],
+                                           files: Optional[Dict[str, Any]],
+                                           effective: UefiCmdAspects,
+                                           raise_on_error: bool) -> Tuple[int, Dict[str, Any]]:
+        """
+            Implementation of :meth:`_execute_request` that also reports the
+            final status code.
+
+            :param method: HTTP method verb.
+            :param url: Absolute URL.
+            :param body: Optional JSON body.
+            :param files: Optional multipart files payload.
+            :param effective: The resolved :class:`UefiCmdAspects`.
+            :param raise_on_error: When ``True`` a final non-success status
+                                   raises :class:`UefiTransportError`; when
+                                   ``False`` it is returned with the
+                                   decoded body.
+
+            :returns: ``(status_code, body)``.
+            :raises: UefiTransportError, TimeoutError
+        """
+        response = self._send_once(method=method, url=url, body=body, files=files, effective=effective)
 
         if response.status_code == 401 and self._can_renew_token():
             self._logger.warning(
                 "Received 401 on %s %s; attempting token renewal.", method, url,
             )
             self._renew_token()
-            response = self._send_once(method=method, url=url, body=body, files=files)
+            response = self._send_once(method=method, url=url, body=body, files=files, effective=effective)
 
         if response.status_code == 304 and method == "GET":
             cached = self._read_etag_cache(url=url)
             if cached is not None:
                 cached_etag, cached_body = cached
-                return cached_body
+                rtnval = (200, cached_body)
+                return rtnval
 
             err_msg_lines = [
                 "Received 304 Not Modified but no cached body is available.",
@@ -757,7 +858,12 @@ class UefiRedfishTransport:
                 err_msg = os.linesep.join(err_msg_lines)
                 raise UefiTransportError(err_msg) from None
 
-            rtnval = self._poll_task_monitor(monitor_url=monitor_url, effective=effective)
+            task_body = self._poll_task_monitor(monitor_url=monitor_url, effective=effective)
+            rtnval = (200, task_body)
+            return rtnval
+
+        if (status_code < 200 or status_code >= 300) and not raise_on_error:
+            rtnval = (status_code, self._decode_json_body(response=response))
             return rtnval
 
         if status_code < 200 or status_code >= 300:
@@ -780,23 +886,29 @@ class UefiRedfishTransport:
         if method == "GET":
             self._record_etag(url=url, response=response)
 
-        rtnval = self._decode_json_body(response=response)
+        rtnval = (status_code, self._decode_json_body(response=response))
         return rtnval
 
     def _send_once(self, method: str, url: str,
                          body: Optional[Dict[str, Any]],
-                         files: Optional[Dict[str, Any]]) -> "requests.Response":
+                         files: Optional[Dict[str, Any]],
+                         effective: Optional[UefiCmdAspects] = None) -> "requests.Response":
         """
             Emit a single HTTP request with all mandatory headers attached.
             GET requests include ``If-None-Match`` when a cached ETag is
-            present for the URL.
+            present for the URL.  Every request carries
+            ``timeout=(connection_timeout, inactivity_timeout)``; a
+            :mod:`requests` timeout is raised as :class:`TimeoutError`.
 
             :param method: HTTP method verb.
             :param url: Absolute URL.
             :param body: Optional JSON body.
             :param files: Optional multipart files payload.
+            :param effective: The aspects of the call; ``None`` uses the
+                              instance default.
 
             :returns: The :class:`requests.Response` object.
+            :raises: TimeoutError, UefiTransportError
         """
         if self._session is None:
             err_msg = "Internal error: _send_once called with no active requests.Session."
@@ -819,6 +931,7 @@ class UefiRedfishTransport:
         request_kwargs: Dict[str, Any] = {
             "headers": headers,
             "verify": self._verify,
+            "timeout": self._request_timeout(effective=effective),
         }
         if body is not None and files is None:
             request_kwargs["json"] = body
@@ -827,13 +940,13 @@ class UefiRedfishTransport:
 
         method_upper = method.upper()
         if method_upper == "GET":
-            response = self._session.get(url, **request_kwargs)
+            send_func = self._session.get
         elif method_upper == "POST":
-            response = self._session.post(url, **request_kwargs)
+            send_func = self._session.post
         elif method_upper == "PATCH":
-            response = self._session.patch(url, **request_kwargs)
+            send_func = self._session.patch
         elif method_upper == "DELETE":
-            response = self._session.delete(url, **request_kwargs)
+            send_func = self._session.delete
         else:
             err_msg_lines = [
                 "Internal error: _send_once received an unsupported method.",
@@ -841,6 +954,18 @@ class UefiRedfishTransport:
             ]
             err_msg = os.linesep.join(err_msg_lines)
             raise UefiTransportError(err_msg) from None
+
+        try:
+            response = send_func(url, **request_kwargs)
+        except requests.exceptions.Timeout as terr:
+            err_msg_lines = [
+                "Redfish request timed out.",
+                "METHOD:  {}".format(method_upper),
+                "URL:     {}".format(url),
+                "TIMEOUT: {}".format(request_kwargs["timeout"]),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise TimeoutError(err_msg) from terr
 
         return response
 
@@ -899,8 +1024,28 @@ class UefiRedfishTransport:
                 url=full_monitor_url,
                 body=None,
                 files=None,
+                effective=effective,
             )
             status_code = response.status_code
+
+            # DSP0266: once the operation is done the task monitor answers
+            # with the operation's final status; an error status is the
+            # final (failed) result, not a reason to keep polling.
+            if status_code >= 400:
+                body_excerpt = self._safe_body_excerpt(response=response)
+                err_msg_lines = [
+                    "Redfish task monitor returned an error status.",
+                    "MONITOR: {}".format(full_monitor_url),
+                    "STATUS:  {}".format(status_code),
+                    "POLLS:   {}".format(poll_count),
+                ]
+                err_msg = os.linesep.join(err_msg_lines)
+                details = [
+                    "monitor_url={}".format(full_monitor_url),
+                    "status={}".format(status_code),
+                    "body_excerpt={}".format(body_excerpt),
+                ]
+                raise UefiTransportError(err_msg, details=details) from None
 
             # A terminal 2xx response with a parsable body may still be the task body
             # with a TaskState.  If the server has transitioned to the final resource

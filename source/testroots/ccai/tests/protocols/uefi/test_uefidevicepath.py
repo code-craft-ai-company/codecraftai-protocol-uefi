@@ -515,7 +515,11 @@ def test_text_round_trip_cdrom() -> None:
     return
 
 def test_text_round_trip_file() -> None:
-    _assert_stable(text="File(\\EFI\\BOOT\\BOOTX64.EFI)")
+    """
+        MYT-763 / D32: UEFI 2.10 sec. 10.6.1.6 - a Media File Path node's
+        text form is the bare path.
+    """
+    _assert_stable(text="\\EFI\\BOOT\\BOOTX64.EFI")
     return
 
 def test_text_round_trip_fv() -> None:
@@ -608,7 +612,11 @@ def test_cross_cdrom() -> None:
     return
 
 def test_cross_file() -> None:
-    _cross(text="File(\\EFI\\BOOT\\BOOTX64.EFI)")
+    """
+        MYT-763 / D32: bytes -> text gives the bare path (UEFI 2.10 sec.
+        10.6.1.6).
+    """
+    _cross(text="\\EFI\\BOOT\\BOOTX64.EFI")
     return
 
 def test_cross_fv() -> None:
@@ -899,7 +907,7 @@ _CORPUS: Tuple[Tuple[str, bytes, str], ...] = (
     (
         "file",
         _file_node_bytes(path="\\EFI\\BOOT\\BOOTX64.EFI") + _end_entire(),
-        "File(\\EFI\\BOOT\\BOOTX64.EFI)",
+        "\\EFI\\BOOT\\BOOTX64.EFI",  # UEFI 2.10 sec. 10.6.1.6: bare path
     ),
 )
 
@@ -998,3 +1006,52 @@ if _HYPOTHESIS_AVAILABLE:
             re_text = device_path_to_text(re_parsed)
             testbase.assert_equal(re_text, text)
             return
+
+
+# ---------------------------------------------------------------------------
+# MYT-763: bare file-path text (UEFI 2.10 sec. 10.6.1.6)
+# ---------------------------------------------------------------------------
+
+def test_device_path_from_text_accepts_bare_file_path() -> None:
+    """
+        MYT-763: EDK2 prints a Media File Path node as the bare path; the
+        parser required ``File(...)`` and split on ``'\\'``.
+    """
+    bare = device_path_from_text(
+        "PciRoot(0x0)/Pci(0x1,0x0)/\\EFI\\BOOT\\BOOTX64.EFI")
+    wrapped = device_path_from_text(
+        "PciRoot(0x0)/Pci(0x1,0x0)/File(\\EFI\\BOOT\\BOOTX64.EFI)")
+
+    testbase.assert_equal(bare, wrapped)
+    return
+
+def test_device_path_from_text_bare_file_path_alone() -> None:
+    """
+        MYT-763: a path that is only a file path parses to one File node.
+    """
+    path = device_path_from_text("\\EFI\\BOOT\\BOOTX64.EFI")
+    expected = device_path_from_text("File(\\EFI\\BOOT\\BOOTX64.EFI)")
+    testbase.assert_equal(path, expected)
+    return
+
+
+def test_device_path_to_text_emits_bare_file_path_after_nodes() -> None:
+    """
+        MYT-763 / D32: UEFI 2.10 sec. 10.6.1.6 / EDK2 DevPathToTextFilePath -
+        ``.../HD(...)/\\EFI\\BOOT\\BOOTX64.EFI``; ``File(...)`` input still
+        parses.
+    """
+    text = "PciRoot(0x0)/Pci(0x1,0x0)/\\EFI\\BOOT\\BOOTX64.EFI"
+    testbase.assert_equal(device_path_to_text(device_path_from_text(text)), text)
+    testbase.assert_equal(
+        device_path_to_text(device_path_from_text("PciRoot(0x0)/Pci(0x1,0x0)/File(\\EFI\\BOOT\\BOOTX64.EFI)")),
+        text)
+    return
+
+def test_device_path_to_text_keeps_file_form_when_bare_text_is_ambiguous() -> None:
+    """
+        MYT-763 / D32: a name the parser could not read back bare (no
+        ``\\`` or ``.``) keeps ``File(...)`` so text round-trips.
+    """
+    _assert_stable(text="File(Boot)")
+    return

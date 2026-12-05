@@ -40,6 +40,12 @@ from ccai.protocols.uefi.uefiaspects import (
     UefiCmdAspects,
     resolve_aspects,
 )
+from ccai.protocols.uefi.uefidmpstore import (
+    DMPSTORE_HEADER_REGEX,
+    DMPSTORE_ROW_REGEX,
+    resolve_dmpstore_guid,
+    strip_ansi_escapes,
+)
 from ccai.protocols.uefi.uefiexceptions import UefiShellError
 from ccai.protocols.uefi.uefilogging import (
     UEFI_SHELL_CHANNEL,
@@ -95,7 +101,23 @@ _MAP_DEVICE_PATH_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-# ``ls`` long-format entry line.  Example:
+# EDK2 ShellPkg ``ls`` row (Ls.c, STR_LS_LINE_START_ALL
+# "%t %5s %1c % ,L11d  " followed by the name; %t renders
+# "MM/DD/YYYY  HH:MM").  Examples:
+#   10/20/2026  02:21 <DIR>   r           0  BOOT
+#   10/20/2026  02:21           1,234,567  My Notes.txt
+# The name is the rest of the line, so names containing spaces survive.
+EDK2_LS_ROW_REGEX = re.compile(
+    r"^\s*(?P<date>\d{1,2}/\d{1,2}/\d{2,4})\s+"
+    r"(?P<time>\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AaPp][Mm]?)?)\s+"
+    r"(?:(?P<dir><DIR>)\s+)?"
+    r"(?:(?P<attr>[A-Za-z])\s+)?"
+    r"(?P<size>\d[\d,]*)\s{2,}"
+    r"(?P<name>\S.*?)\s*$"
+)
+
+# Legacy ``ls`` long-format entry line (kept for shells that print the
+# attribute column first).  Example:
 #   <DIR>     05/11/2024  14:32                 EFI
 #   A         05/11/2024  14:32       1,234,567 bootx64.efi
 _LS_ENTRY_REGEX = re.compile(
@@ -119,8 +141,13 @@ _BCFG_OPTION_REGEX = re.compile(
 _BCFG_DESC_REGEX = re.compile(r"^\s*Desc\s*-\s*(?P<desc>.*)$")
 _BCFG_DEVPATH_REGEX = re.compile(r"^\s*DevPath\s*-\s*(?P<dp>.*)$")
 
-# ``dmpstore`` block header.  Example:
+# ``dmpstore`` block header.  The EDK2 single-line form
+#   Variable NV+RT+BS '8BE4DF61-93CA-11D2-AA0D-00E098032B8C:BootOrder' DataSize = 0x0C
+# and its hex rows are matched with the shared
+# :mod:`ccai.protocols.uefi.uefidmpstore` expressions; the legacy two-line
+# form below stays accepted:
 #   Variable NV+BS 'GlobalDontKnow':{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}
+#     DataSize = 0x08
 _DMPSTORE_HEADER_REGEX = re.compile(
     r"^Variable\s+(?P<attrs_text>[A-Za-z0-9+_-]+)\s+"
     r"'(?P<name>[^']*)'\s*:\s*"
@@ -129,11 +156,8 @@ _DMPSTORE_HEADER_REGEX = re.compile(
 _DMPSTORE_DATASIZE_REGEX = re.compile(
     r"^\s*DataSize\s*=\s*0x(?P<size>[0-9A-Fa-f]+)\s*$"
 )
-_DMPSTORE_HEXLINE_REGEX = re.compile(
-    r"^\s*(?P<offset>[0-9A-Fa-f]+)\s*:\s*"
-    r"(?P<hexbytes>(?:[0-9A-Fa-f]{2}\s+)+)"
-    r"\*(?P<ascii>.*)\*\s*$"
-)
+# DumpHex row; '-' separates the eighth and ninth byte.
+_DMPSTORE_HEXLINE_REGEX = DMPSTORE_ROW_REGEX
 
 # ``dh`` handle line.  Example:
 #   25: VariableArch Variable MonotonicCounter
@@ -561,6 +585,19 @@ def shell_ls(agent: Any, path: str = "",
 
     lines = _split_output_lines(raw_stdout=stdout)
     for line in lines:
+        edk2_match = EDK2_LS_ROW_REGEX.match(line)
+        if edk2_match is not None:
+            attr_parts = [part for part in (edk2_match.group("dir"), edk2_match.group("attr"))
+                          if part is not None]
+            entries_list.append(LsEntry(
+                attributes=" ".join(attr_parts),
+                size=int(edk2_match.group("size").replace(",", "")),
+                date=edk2_match.group("date"),
+                time=edk2_match.group("time").strip(),
+                name=edk2_match.group("name"),
+            ))
+            continue
+
         match = _LS_ENTRY_REGEX.match(line)
         if match is None:
             unparsed.append(line)
@@ -983,11 +1020,12 @@ def _decode_hex_row(hexbytes_text: str) -> bytes:
         Convert the hex byte segment of a dmpstore hex-dump row into
         :class:`bytes`.
 
-        :param hexbytes_text: Whitespace-separated pairs of hex digits.
+        :param hexbytes_text: Pairs of hex digits separated by blanks or
+                              by DumpHex's ``-`` after the eighth byte.
 
         :returns: The decoded byte sequence.
     """
-    tokens = hexbytes_text.split()
+    tokens = re.split(r"[\s-]+", hexbytes_text.strip())
     byte_list: List[int] = []
     for token in tokens:
         byte_list.append(int(token, 16))
@@ -1018,6 +1056,39 @@ def _flush_dmpstore_entry(vname: Optional[str], vguid: Optional[str],
         attributes=vattrs,
         data=bytes(vdata),
     ))
+    return
+
+
+def _check_dmpstore_size(command: str, status: int, stdout: str, stderr: str,
+                         vname: Optional[str], declared_size: Optional[int],
+                         vdata: bytearray) -> None:
+    """
+        Raise when a dmpstore block's hex rows hold fewer bytes than its
+        ``DataSize`` (a row the parser could not read).
+
+        :param command: The dispatched command (for diagnostics).
+        :param status: Shell exit status.
+        :param stdout: Captured stdout.
+        :param stderr: Captured stderr.
+        :param vname: The block's variable name, or ``None`` before the
+                      first header.
+        :param declared_size: The block's ``DataSize``, when printed.
+        :param vdata: The bytes collected for the block.
+
+        :raises: UefiShellError
+    """
+    if vname is None or declared_size is None:
+        return
+
+    if len(vdata) < declared_size:
+        _raise_shell_error(
+            command=command,
+            status=status,
+            stdout=stdout,
+            stderr=stderr,
+            summary="UEFI Shell 'dmpstore' block for {!r} holds {} of {} bytes.".format(
+                vname, len(vdata), declared_size),
+        )
     return
 
 
@@ -1067,11 +1138,39 @@ def shell_dmpstore(agent: Any,
     current_guid: Optional[str] = None
     current_attrs: int = 0
     current_data: bytearray = bytearray()
+    current_size: Optional[int] = None
     inside_data_block: bool = False
 
-    for line in lines:
+    for raw_line in lines:
+        line = strip_ansi_escapes(raw_line)
+
+        edk2_header_match = DMPSTORE_HEADER_REGEX.match(line)
+        if edk2_header_match is not None:
+            _check_dmpstore_size(command=command, status=status, stdout=stdout, stderr=stderr,
+                                 vname=current_name, declared_size=current_size,
+                                 vdata=current_data)
+            _flush_dmpstore_entry(
+                vname=current_name,
+                vguid=current_guid,
+                vattrs=current_attrs,
+                vdata=current_data,
+                collector=entries_list,
+            )
+            guid_text = edk2_header_match.group("guid_text")
+            resolved_guid = resolve_dmpstore_guid(guid_text=guid_text)
+            current_name = edk2_header_match.group("name")
+            current_guid = str(resolved_guid).upper() if resolved_guid is not None else guid_text
+            current_attrs = _decode_dmpstore_attrs(attrs_text=edk2_header_match.group("attr_tokens"))
+            current_data = bytearray()
+            current_size = int(edk2_header_match.group("size"), 16)
+            inside_data_block = True
+            continue
+
         header_match = _DMPSTORE_HEADER_REGEX.match(line)
         if header_match is not None:
+            _check_dmpstore_size(command=command, status=status, stdout=stdout, stderr=stderr,
+                                 vname=current_name, declared_size=current_size,
+                                 vdata=current_data)
             _flush_dmpstore_entry(
                 vname=current_name,
                 vguid=current_guid,
@@ -1084,6 +1183,7 @@ def shell_dmpstore(agent: Any,
             attrs_text = header_match.group("attrs_text")
             current_attrs = _decode_dmpstore_attrs(attrs_text=attrs_text)
             current_data = bytearray()
+            current_size = None
             inside_data_block = False
             continue
 
@@ -1093,12 +1193,13 @@ def shell_dmpstore(agent: Any,
 
         size_match = _DMPSTORE_DATASIZE_REGEX.match(line)
         if size_match is not None:
+            current_size = int(size_match.group("size"), 16)
             inside_data_block = False
             continue
 
         hex_match = _DMPSTORE_HEXLINE_REGEX.match(line)
         if hex_match is not None and current_name is not None:
-            row_bytes = _decode_hex_row(hexbytes_text=hex_match.group("hexbytes"))
+            row_bytes = _decode_hex_row(hexbytes_text=hex_match.group("hex"))
             current_data.extend(row_bytes)
             continue
 
@@ -1110,8 +1211,10 @@ def shell_dmpstore(agent: Any,
                 unparsed.append(line)
             continue
 
-        unparsed.append(line)
+        unparsed.append(raw_line)
 
+    _check_dmpstore_size(command=command, status=status, stdout=stdout, stderr=stderr,
+                         vname=current_name, declared_size=current_size, vdata=current_data)
     _flush_dmpstore_entry(
         vname=current_name,
         vguid=current_guid,
@@ -1735,6 +1838,7 @@ def shell_devtree(agent: Any,
 
 
 __all__ = [
+    "EDK2_LS_ROW_REGEX",
     "BcfgEntry",
     "BcfgResult",
     "DevtreeNode",

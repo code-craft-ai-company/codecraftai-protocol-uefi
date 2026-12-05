@@ -22,6 +22,7 @@ __credits__ = []
 
 import os
 import re
+import select
 import socket
 import time
 
@@ -501,7 +502,7 @@ class UefiSerialTransport:
         while True:
             self._attempt_count += 1
             try:
-                self._open_backend()
+                self._open_backend(connection_timeout=float(effective.connection_timeout))
                 self._connected = True
                 elapsed = time.monotonic() - start
                 self._logger.info(
@@ -933,9 +934,14 @@ class UefiSerialTransport:
     # Internal helpers
     # -----------------------------------------------------------------------
 
-    def _open_backend(self) -> None:
+    def _open_backend(self, connection_timeout: Optional[float] = None) -> None:
         """
             Open the backend appropriate to the resolved endpoint scheme.
+
+            :param connection_timeout: Bound on a TCP connect for the
+                                       ``socket://`` / ``telnet://``
+                                       schemes; ``None`` leaves the OS
+                                       default.
 
             :raises: ConfigurationError, SerialException, OSError
         """
@@ -944,11 +950,11 @@ class UefiSerialTransport:
             return
 
         if self._scheme == ENDPOINT_SCHEME_SOCKET:
-            self._open_socket(strip_iac=False)
+            self._open_socket(strip_iac=False, connection_timeout=connection_timeout)
             return
 
         if self._scheme == ENDPOINT_SCHEME_TELNET:
-            self._open_socket(strip_iac=True)
+            self._open_socket(strip_iac=True, connection_timeout=connection_timeout)
             return
 
         err_msg_lines = [
@@ -984,7 +990,7 @@ class UefiSerialTransport:
         self._serial = handle
         return
 
-    def _open_socket(self, strip_iac: bool) -> None:
+    def _open_socket(self, strip_iac: bool, connection_timeout: Optional[float] = None) -> None:
         """
             Open a raw TCP socket for a ``socket://`` or ``telnet://``
             endpoint.  The ``strip_iac`` flag is carried implicitly via
@@ -993,10 +999,14 @@ class UefiSerialTransport:
 
             :param strip_iac: Whether to strip telnet IAC sequences from
                               the inbound stream.
+            :param connection_timeout: Bound on the TCP connect; the
+                                       connect retry loop in
+                                       :meth:`connect` handles the
+                                       resulting ``TimeoutError``.
         """
         host, port = _split_host_port(address=self._address)
 
-        sock = socket.create_connection(address=(host, port))
+        sock = socket.create_connection(address=(host, port), timeout=connection_timeout)
         sock.settimeout(0.0)
 
         self._socket = sock
@@ -1051,11 +1061,30 @@ class UefiSerialTransport:
             return is_open
 
         if self._socket is not None:
+            # send(b"") succeeds on a TCP socket whose peer has closed; a
+            # readable socket whose peeked read is empty is at end of file.
+            sock = self._socket
             try:
-                self._socket.send(b"")
-                rtnval = True
-            except Exception:
+                readable, _, _ = select.select([sock], [], [], 0)
+            except (OSError, ValueError):
                 rtnval = False
+                return rtnval
+
+            if len(readable) == 0:
+                rtnval = True
+                return rtnval
+
+            try:
+                sock.settimeout(0.0)
+                peeked = sock.recv(1, socket.MSG_PEEK)
+            except BlockingIOError:
+                rtnval = True
+                return rtnval
+            except OSError:
+                rtnval = False
+                return rtnval
+
+            rtnval = len(peeked) > 0
             return rtnval
 
         rtnval = False
@@ -1199,6 +1228,18 @@ class UefiSerialTransport:
         if piece is None:
             rtnval = b""
             return rtnval
+
+        if len(piece) == 0 and want > 0:
+            # recv() returns b"" only at end of file (no data raises
+            # socket.timeout / BlockingIOError): the peer closed.
+            endpoint = self._credential.device
+            self.disconnect()
+            err_msg_lines = [
+                "UefiSerialTransport: the console endpoint closed the connection.",
+                "ENDPOINT: {}".format(endpoint),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise ConnectionError(err_msg)
 
         rtnval = bytes(piece)
         return rtnval

@@ -691,3 +691,110 @@ def test_include_must_be_list_of_str() -> None:
             include=[123],  # type: ignore[list-item]
         )
     return
+
+# ------------------------------------------------------------------
+# MYT-386: delete mode honours the sync scope and FAT case rules
+# ------------------------------------------------------------------
+
+def test_delete_mode_leaves_excluded_remote_files_alone() -> None:
+    """
+        MYT-386 (D20): rsync semantics; a remote file matching an exclude
+        glob is outside the sync scope and is not deleted.
+    """
+    local_root = _make_tmp_root()
+    _write_local_file(
+        root=local_root, rel="kept.efi", content=b"KEPT",
+    )
+
+    remote_root = "/EFI/vendor"
+    fake = _FakeEspFileProvider(
+        remote_root=remote_root,
+        initial_files={
+            "kept.efi": b"KEPT",
+            "grubenv": b"ENV",
+            "orphan.efi": b"ORPHAN",
+        },
+    )
+
+    workflow = EspContentSync(esp=fake)
+    stats = workflow.sync(
+        local_root=str(local_root),
+        remote_root=remote_root,
+        exclude=["grubenv"],
+        delete=True,
+    )
+
+    testbase.assert_equal(stats.deleted, 1)
+    testbase.assert_true("grubenv" in fake.stored_files)
+    testbase.assert_true("orphan.efi" not in fake.stored_files)
+    return
+
+def test_delete_mode_leaves_files_outside_include_alone() -> None:
+    """
+        MYT-386: with ``include`` given, remote files the include globs do
+        not select are outside the sync scope.
+    """
+    local_root = _make_tmp_root()
+    _write_local_file(
+        root=local_root, rel="kept.efi", content=b"KEPT",
+    )
+
+    remote_root = "/EFI/vendor"
+    fake = _FakeEspFileProvider(
+        remote_root=remote_root,
+        initial_files={
+            "kept.efi": b"KEPT",
+            "grub.cfg": b"CFG",
+            "orphan.efi": b"ORPHAN",
+        },
+    )
+
+    workflow = EspContentSync(esp=fake)
+    stats = workflow.sync(
+        local_root=str(local_root),
+        remote_root=remote_root,
+        include=["*.efi"],
+        delete=True,
+    )
+
+    testbase.assert_equal(stats.deleted, 1)
+    testbase.assert_true("grub.cfg" in fake.stored_files)
+    testbase.assert_true("orphan.efi" not in fake.stored_files)
+    return
+
+class _CaseVariantEsp:
+    """
+        Remote tree holding ``Boot/grubx64.efi``; records deletions.
+    """
+
+    def __init__(self) -> None:
+        self.deleted: List[str] = []
+        return
+
+    def directory_tree(self, path: str, depth: int, aspects: Any) -> Dict[str, Any]:
+        boot = {"path": path + "/Boot",
+                "entries": {"grubx64.efi": EspDirEntry(name="grubx64.efi", size=1,
+                                                       is_directory=False, modified=None)},
+                "children": {}}
+        rtnval = {"path": path,
+                  "entries": {"Boot": EspDirEntry(name="Boot", size=0, is_directory=True,
+                                                  modified=None)},
+                  "children": {"Boot": boot}}
+        return rtnval
+
+    def file_delete(self, path: str, aspects: Any) -> None:
+        self.deleted.append(path)
+        return
+
+def test_orphan_matching_is_case_insensitive() -> None:
+    """
+        MYT-386: FAT names are case-insensitive; ``Boot/grubx64.efi`` on
+        the ESP is the local ``BOOT/grubx64.efi``, not an orphan.
+    """
+    esp = _CaseVariantEsp()
+    workflow = EspContentSync(esp=esp)  # type: ignore[arg-type]
+    deleted = workflow._delete_orphans(remote_root="/EFI", local_set={"BOOT/grubx64.efi"},
+                                       aspects=DEFAULT_CMD_ASPECTS)
+    testbase.assert_equal(esp.deleted, [])
+    testbase.assert_equal(deleted, 0)
+    return

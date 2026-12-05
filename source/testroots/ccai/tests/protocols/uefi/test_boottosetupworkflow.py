@@ -515,3 +515,114 @@ def test_default_result_has_no_navigator() -> None:
     testbase.assert_true(result.hii_navigator is None)
     testbase.assert_true(result.success)
     return
+
+
+# ---------------------------------------------------------------------------
+# MYT-385: the package's RebootWorkflow, restore on failure, read failures
+# ---------------------------------------------------------------------------
+
+from ccai.protocols.uefi.uefirebootworkflow import RebootWorkflow  # noqa: E402
+
+
+class _RecordingRebootWorkflow(RebootWorkflow):
+    """
+        The package's own :class:`RebootWorkflow` with the reset replaced
+        by a recorder (or by a failure).
+    """
+
+    def __init__(self, fail: bool = False) -> None:
+        RebootWorkflow.__init__(self, agent=None)
+        self.calls: List[Dict[str, Any]] = []
+        self._fail = fail
+        return
+
+    def reboot_and_verify(self, kind: Any = None, wait_for_shell: bool = True,
+                                capture_console: bool = False, aspects: Any = None) -> Any:
+        self.calls.append({"wait_for_shell": wait_for_shell, "aspects": aspects})
+        if self._fail:
+            raise UefiError("reset could not be issued")
+        return None
+
+
+def _seeded_store(prior: Optional[int]) -> _FakeVariableStore:
+    variable_store = _FakeVariableStore()
+    variable_store.seed(
+        name=OS_INDICATIONS_SUPPORTED_VARIABLE_NAME,
+        vendor_guid=EFI_GLOBAL_VARIABLE_GUID,
+        attributes=UefiVariableAttributes.BOOTSERVICE_ACCESS,
+        data=_encode_u64_le(EFI_OS_INDICATIONS_BOOT_TO_FW_UI),
+    )
+    if prior is not None:
+        variable_store.seed(
+            name=OS_INDICATIONS_VARIABLE_NAME,
+            vendor_guid=EFI_GLOBAL_VARIABLE_GUID,
+            attributes=UefiVariableAttributes.NON_VOLATILE,
+            data=_encode_u64_le(prior),
+        )
+    return variable_store
+
+def test_enter_setup_drives_package_reboot_workflow() -> None:
+    """
+        MYT-385: the package's RebootWorkflow offers reboot_and_verify, not
+        reboot; enter_setup used to fail after arming OsIndications.
+    """
+    reboot = _RecordingRebootWorkflow()
+    workflow = BootToSetupWorkflow(agent=_FakeAgent(), variable_store=_seeded_store(prior=None),
+                                   reboot_workflow=reboot, aspects=DEFAULT_CMD_ASPECTS)
+    workflow.enter_setup()
+    testbase.assert_equal(reboot.calls, [{"wait_for_shell": False, "aspects": DEFAULT_CMD_ASPECTS}])
+    return
+
+def test_enter_setup_restores_os_indications_when_reboot_fails() -> None:
+    """
+        MYT-385: a failed reboot dispatch writes the prior OsIndications
+        back before the error propagates.
+    """
+    prior = EFI_OS_INDICATIONS_START_OS_RECOVERY
+    variable_store = _seeded_store(prior=prior)
+    workflow = BootToSetupWorkflow(agent=_FakeAgent(), variable_store=variable_store,
+                                   reboot_workflow=_RecordingRebootWorkflow(fail=True))
+    with testbase.raises(UefiError):
+        workflow.enter_setup()
+
+    written = [int.from_bytes(call.data, byteorder="little") for call in variable_store.set_calls]
+    testbase.assert_equal(written, [prior | EFI_OS_INDICATIONS_BOOT_TO_FW_UI, prior])
+    return
+
+def test_enter_setup_without_reboot_entry_point_writes_nothing() -> None:
+    """
+        MYT-385: the collaborator is checked before OsIndications is
+        written.
+    """
+    class _Broken:
+        pass
+
+    variable_store = _seeded_store(prior=None)
+    workflow = BootToSetupWorkflow(agent=_FakeAgent(), variable_store=variable_store,
+                                   reboot_workflow=_Broken())
+    with testbase.raises(UefiError):
+        workflow.enter_setup()
+    testbase.assert_equal(len(variable_store.set_calls), 0)
+    return
+
+def test_os_indications_read_failure_is_not_treated_as_absent() -> None:
+    """
+        MYT-385: only EFI_NOT_FOUND means "absent"; any other read failure
+        propagates instead of clearing the other OsIndications bits.
+    """
+    variable_store = _seeded_store(prior=None)
+    original_get = variable_store.get_variable
+
+    def failing_get(name: str, vendor_guid: Any, aspects: Any = None) -> UefiVariable:
+        if name == OS_INDICATIONS_VARIABLE_NAME:
+            raise UefiVariableError("transport dropped", name=name, efi_status=0x8000_0000_0000_0007)
+        rtnval = original_get(name=name, vendor_guid=vendor_guid, aspects=aspects)
+        return rtnval
+
+    variable_store.get_variable = failing_get  # type: ignore[assignment]
+    workflow = BootToSetupWorkflow(agent=_FakeAgent(), variable_store=variable_store,
+                                   reboot_workflow=_RecordingRebootWorkflow())
+    with testbase.raises(UefiVariableError):
+        workflow.enter_setup()
+    testbase.assert_equal(len(variable_store.set_calls), 0)
+    return

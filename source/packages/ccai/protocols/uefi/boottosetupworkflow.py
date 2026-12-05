@@ -38,10 +38,11 @@ from ccai.protocols.uefi.uefiaspects import (
     UefiCmdAspects,
     resolve_aspects,
 )
-from ccai.protocols.uefi.uefiexceptions import UefiError
+from ccai.protocols.uefi.uefiexceptions import UefiError, UefiVariableError
 from ccai.protocols.uefi.uefiguids import EFI_GLOBAL_VARIABLE_GUID
 from ccai.protocols.uefi.uefihii import HiiFormNavigator
 from ccai.protocols.uefi.uefivariables import (
+    EFI_NOT_FOUND,
     UefiVariable,
     UefiVariableAttributes,
     VariableStore,
@@ -148,12 +149,13 @@ class BootToSetupWorkflow:
         :param variable_store: The :class:`VariableStore` used for both
                                ``OsIndicationsSupported`` reads and the
                                ``OsIndications`` read-modify-write.
-        :param reboot_workflow: An object exposing a ``reboot`` method with
-                                the signature ``reboot(wait_for_shell: bool,
-                                aspects: UefiCmdAspects) -> None`` or
-                                compatible.  Typically a
-                                ``RebootWorkflow`` instance from
-                                ``6-reboot-and-verify``.
+        :param reboot_workflow: Typically the package's
+                                :class:`RebootWorkflow`, whose
+                                ``reboot_and_verify(wait_for_shell=...,
+                                aspects=...)`` is called; any object
+                                exposing ``reboot(wait_for_shell: bool,
+                                aspects: UefiCmdAspects)`` is accepted
+                                too.
         :param aspects: Default :class:`UefiCmdAspects` used when a per-call
                         override is not supplied.
     """
@@ -195,9 +197,14 @@ class BootToSetupWorkflow:
                ``prior_os_indications`` on the returned result.
             3. Writes ``OsIndications = prior | BOOT_TO_FW_UI`` with
                attributes ``NV | BS | RT``.
-            4. Invokes ``reboot_workflow.reboot(wait_for_shell=False,
-               aspects=effective)`` because the Shell will not be reachable
-               inside the Setup UI.
+            4. Invokes ``reboot_workflow.reboot_and_verify(
+               wait_for_shell=False, aspects=effective)`` (the package's
+               :class:`RebootWorkflow`) or, for other collaborators,
+               ``reboot_workflow.reboot(wait_for_shell=False,
+               aspects=effective)``; the Shell will not be reachable inside
+               the Setup UI.  When the reboot call raises, the prior
+               ``OsIndications`` value is written back before the error
+               propagates.
             5. When ``expose_navigator=True``, constructs a
                :class:`HiiFormNavigator` bound to the agent's serial
                transport.  Raises :class:`UefiError` if
@@ -220,6 +227,10 @@ class BootToSetupWorkflow:
         )
         self._require_boot_to_fw_ui_supported(supported_mask=supported_mask)
 
+        # Resolve the reboot entry point before anything is written, so a
+        # mis-wired collaborator cannot leave BOOT_TO_FW_UI armed.
+        reboot_callable = self._resolve_reboot_callable()
+
         prior_value = self._read_os_indications(aspects=effective_aspects)
 
         target_value = prior_value | EFI_OS_INDICATIONS_BOOT_TO_FW_UI
@@ -228,7 +239,15 @@ class BootToSetupWorkflow:
             value=target_value, aspects=effective_aspects,
         )
 
-        self._issue_reboot(aspects=effective_aspects)
+        try:
+            reboot_callable(wait_for_shell=False, aspects=effective_aspects)
+        except Exception:
+            # The reset was not issued: put OsIndications back so the next
+            # unrelated boot does not land in Setup, then re-raise.
+            self._write_os_indications(
+                value=prior_value, aspects=effective_aspects,
+            )
+            raise
 
         navigator: Optional[HiiFormNavigator] = None
         if expose_navigator is True:
@@ -311,8 +330,8 @@ class BootToSetupWorkflow:
         """
             Read ``OsIndications``.  When the variable does not exist, the
             UEFI spec allows the caller to treat the prior value as ``0``;
-            this helper catches the ``UefiError`` raised by the backend and
-            returns ``0`` in that case.
+            this helper returns ``0`` when the backend reports
+            ``EFI_NOT_FOUND`` and re-raises every other read failure.
 
             :param aspects: Effective aspects.
 
@@ -324,7 +343,11 @@ class BootToSetupWorkflow:
                 vendor_guid=EFI_GLOBAL_VARIABLE_GUID,
                 aspects=aspects,
             )
-        except UefiError:
+        except UefiVariableError as verr:
+            # Only a genuinely absent variable reads as 0; any other read
+            # failure must not let the write clear the other bits.
+            if verr.efi_status != EFI_NOT_FOUND:
+                raise
             rtnval = 0
             return rtnval
 
@@ -356,28 +379,30 @@ class BootToSetupWorkflow:
         )
         return
 
-    def _issue_reboot(self, aspects: UefiCmdAspects) -> None:
+    def _resolve_reboot_callable(self) -> Any:
         """
-            Call ``reboot_workflow.reboot(wait_for_shell=False, aspects)``.
-            The ``wait_for_shell=False`` argument is critical: the Shell
-            will not be reachable inside the Setup UI, so the reboot
-            primitive must not poll for a Shell prompt.
+            Return the reboot entry point of the collaborator:
+            ``reboot_and_verify`` (the package's :class:`RebootWorkflow`)
+            when present, else ``reboot``.  Both are called with
+            ``wait_for_shell=False`` because the Shell is not reachable
+            inside the Setup UI.
 
-            :param aspects: Effective aspects.
-
+            :returns: The bound reboot callable.
             :raises: UefiError
         """
-        reboot_callable = getattr(self._reboot_workflow, "reboot", None)
-        if not callable(reboot_callable):
-            err_msg_lines = [
-                "BootToSetupWorkflow: 'reboot_workflow' does not expose a 'reboot' callable.",
-                "GOT: type={}".format(type(self._reboot_workflow).__name__),
-            ]
-            err_msg = os.linesep.join(err_msg_lines)
-            raise UefiError(err_msg)
+        for attr_name in ("reboot_and_verify", "reboot"):
+            candidate = getattr(self._reboot_workflow, attr_name, None)
+            if callable(candidate):
+                rtnval = candidate
+                return rtnval
 
-        reboot_callable(wait_for_shell=False, aspects=aspects)
-        return
+        err_msg_lines = [
+            "BootToSetupWorkflow: 'reboot_workflow' exposes neither 'reboot_and_verify' nor 'reboot'.",
+            "GOT: type={}".format(type(self._reboot_workflow).__name__),
+            "HINT: pass a ccai.protocols.uefi.uefirebootworkflow.RebootWorkflow.",
+        ]
+        err_msg = os.linesep.join(err_msg_lines)
+        raise UefiError(err_msg)
 
     def _build_navigator(self, aspects: UefiCmdAspects) -> HiiFormNavigator:
         """

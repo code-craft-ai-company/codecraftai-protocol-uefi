@@ -112,6 +112,17 @@ _SHELL_TIME_REVERSED_RE = re.compile(
     re.DOTALL,
 )
 
+# EDK2 ShellPkg 'time' (UefiShellLevel2CommandsLib.uni STR_TIME_FORMAT /
+# STR_TIME_FORMAT_LOCAL): "HH:MM:SS (UTC+hh:mm)" or "HH:MM:SS (LOCAL)",
+# without a date; the printed offset is the UTC offset of the local time.
+_SHELL_TIME_ONLY_RE = re.compile(
+    r"(?P<hour>\d{1,2})\s*:\s*(?P<minute>\d{2})\s*:\s*(?P<second>\d{2})\s*"
+    r"\(\s*(?:UTC\s*(?P<sign>[+-])\s*(?P<tz_hour>\d{1,2})\s*:\s*(?P<tz_minute>\d{2})|(?P<local>LOCAL))\s*\)"
+)
+
+# EDK2 ShellPkg 'date' (STR_DATE_FORMAT): "MM/DD/YYYY".
+_SHELL_DATE_RE = re.compile(r"(?P<month>\d{1,2})\s*/\s*(?P<day>\d{1,2})\s*/\s*(?P<year>\d{4})")
+
 
 # ---------------------------------------------------------------------------
 # adjtimex output parser for ssh-host capability discovery.  We look for
@@ -203,6 +214,82 @@ def _parse_shell_time_output(stdout: str) -> datetime.datetime:
             "HOUR: {}".format(hour),
             "MINUTE: {}".format(minute),
             "SECOND: {}".format(second),
+        ]
+        err_msg = os.linesep.join(err_msg_lines)
+        raise UefiError(err_msg) from verr
+
+    return rtnval
+
+
+def _parse_shell_time_only_output(stdout: str) -> Optional[Tuple[datetime.time, datetime.tzinfo]]:
+    """
+        Parse the EDK2 ``time`` output, which carries no date.
+
+        ``(UTC+hh:mm)`` is the UTC offset of the printed local time (EDK2
+        prints the negated EFI_TIME.TimeZone, see UEFI 2.10 sec. 8.3.1).
+        ``(LOCAL)`` (EFI_UNSPECIFIED_TIMEZONE) is read as UTC, the same
+        convention :func:`_parse_shell_time_output` applies to output
+        without a timezone.
+
+        :param stdout: Captured stdout from the ``time`` command.
+
+        :returns: ``(time_of_day, tzinfo)``, or ``None`` when ``stdout`` is
+                  not in this format.
+    """
+    match = _SHELL_TIME_ONLY_RE.search(stdout)
+    if match is None:
+        rtnval = None
+        return rtnval
+
+    if match.group("local") is not None:
+        tzinfo: datetime.tzinfo = datetime.timezone.utc
+    else:
+        minutes = int(match.group("tz_hour")) * 60 + int(match.group("tz_minute"))
+        if match.group("sign") == "-":
+            minutes = -minutes
+        tzinfo = datetime.timezone(datetime.timedelta(minutes=minutes))
+
+    try:
+        time_of_day = datetime.time(int(match.group("hour")), int(match.group("minute")),
+                                    int(match.group("second")))
+    except ValueError as verr:
+        err_msg_lines = [
+            "Shell 'time' output parsed to an invalid time of day.",
+            "OBSERVED: {!r}".format(match.group(0)),
+        ]
+        err_msg = os.linesep.join(err_msg_lines)
+        raise UefiError(err_msg) from verr
+
+    rtnval = (time_of_day, tzinfo)
+    return rtnval
+
+
+def _parse_shell_date_output(stdout: str) -> datetime.date:
+    """
+        Parse the EDK2 ``date`` output (``MM/DD/YYYY``).
+
+        :param stdout: Captured stdout from the ``date`` command.
+
+        :returns: The date.
+        :raises: UefiError
+    """
+    match = _SHELL_DATE_RE.search(stdout)
+    if match is None:
+        preview = stdout if len(stdout) <= 512 else stdout[:512] + "..."
+        err_msg_lines = [
+            "Shell 'date' output did not match MM/DD/YYYY.",
+            "OBSERVED:",
+            preview,
+        ]
+        err_msg = os.linesep.join(err_msg_lines)
+        raise UefiError(err_msg, details=["observed={!r}".format(preview)])
+
+    try:
+        rtnval = datetime.date(int(match.group("year")), int(match.group("month")), int(match.group("day")))
+    except ValueError as verr:
+        err_msg_lines = [
+            "Shell 'date' output parsed to an invalid calendar date.",
+            "OBSERVED: {!r}".format(match.group(0)),
         ]
         err_msg = os.linesep.join(err_msg_lines)
         raise UefiError(err_msg) from verr
@@ -578,7 +665,7 @@ class TimeServices:
             * ``serial`` / ``ipmi-sol`` — converts ``dt`` to UTC and
               issues the UEFI Shell ``time HH:MM:SS`` command.
             * ``ssh-host`` — converts ``dt`` to UTC and issues
-              ``sudo hwclock --set --date '<iso>' --utc``.
+              ``sudo env TZ=UTC hwclock --set --date '<iso>' --utc``.
             * ``redfish`` — ``PATCH /redfish/v1/Managers/<id>`` with a
               body of the form ``{"DateTime": "<iso>"}``.
 
@@ -660,19 +747,62 @@ class TimeServices:
         """
             Run the UEFI Shell ``time`` command and parse its output.
 
+            The EDK2 shell prints only the time of day and its UTC offset
+            (``HH:MM:SS (UTC+hh:mm)``); the date then comes from ``date``,
+            read between two ``time`` reads so that a midnight rollover
+            cannot pair one day's time with the other day's date.
+
             :param aspects: Effective aspects.
 
             :returns: A UTC-aware :class:`datetime.datetime`.
             :raises: UefiError
         """
-        command = "time"
+        stdout = self._run_shell_clock_command(command="time", aspects=aspects)
+
+        first = _parse_shell_time_only_output(stdout=stdout)
+        if first is None:
+            rtnval = _parse_shell_time_output(stdout=stdout)
+            return rtnval
+
+        date_value = _parse_shell_date_output(
+            stdout=self._run_shell_clock_command(command="date", aspects=aspects))
+        second = _parse_shell_time_only_output(
+            stdout=self._run_shell_clock_command(command="time", aspects=aspects))
+        if second is None:
+            err_msg_lines = [
+                "Shell 'time' output changed format between two reads.",
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiError(err_msg)
+
+        if second[0] < first[0]:
+            # Midnight passed between the two 'time' reads; the 'date'
+            # read in between may name either day, a fresh one names the
+            # day of the second read.
+            date_value = _parse_shell_date_output(
+                stdout=self._run_shell_clock_command(command="date", aspects=aspects))
+
+        local = datetime.datetime.combine(date_value, second[0], tzinfo=second[1])
+        rtnval = local.astimezone(datetime.timezone.utc)
+        return rtnval
+
+    def _run_shell_clock_command(self, command: str, aspects: UefiCmdAspects) -> str:
+        """
+            Run a shell ``time`` / ``date`` read and check its status.
+
+            :param command: ``time`` or ``date``.
+            :param aspects: Effective aspects.
+
+            :returns: The command's stdout.
+            :raises: UefiError
+        """
         status, stdout, stderr = self._agent.run_cmd(
             command=command, aspects=aspects,
         )
 
         if status != 0 and status not in tuple(aspects.allowed_error_codes):
             err_msg_lines = [
-                "Shell 'time' command returned a non-zero status.",
+                "Shell '{}' command returned a non-zero status.".format(command),
                 "COMMAND: {}".format(command),
                 "STATUS: {}".format(status),
             ]
@@ -684,7 +814,7 @@ class TimeServices:
                 "stderr={!r}".format(stderr),
             ]) from None
 
-        rtnval = _parse_shell_time_output(stdout=stdout if stdout is not None else "")
+        rtnval = stdout if stdout is not None else ""
         return rtnval
 
     def _set_time_shell(self, utc_dt: datetime.datetime,
@@ -779,7 +909,7 @@ class TimeServices:
     def _set_time_hwclock(self, utc_dt: datetime.datetime,
                                 aspects: UefiCmdAspects) -> None:
         """
-            Issue ``sudo hwclock --set --date '<iso>' --utc`` on the
+            Issue ``sudo env TZ=UTC hwclock --set --date '<iso>' --utc`` on the
             booted host OS.  ``utc_dt`` is rendered as
             ``YYYY-MM-DD HH:MM:SS``.
 
@@ -789,7 +919,9 @@ class TimeServices:
             :raises: UefiError
         """
         iso_str = utc_dt.strftime("%Y-%m-%d %H:%M:%S")
-        command = "sudo hwclock --set --date '{}' --utc".format(iso_str)
+        # hwclock(8): --date is read in the host's local time zone even
+        # with --utc; pinning TZ=UTC makes the UTC rendering exact.
+        command = "sudo env TZ=UTC hwclock --set --date '{}' --utc".format(iso_str)
 
         status, stdout, stderr = self._agent.run_cmd(
             command=command, aspects=aspects,

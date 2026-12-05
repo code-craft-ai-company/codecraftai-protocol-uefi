@@ -268,7 +268,7 @@ def test_sol_already_active_raises_without_evict() -> None:
         evict_existing=False,
     )
 
-    def _popen_factory(argv, stdin=None, stdout=None, stderr=None):
+    def _popen_factory(argv, stdin=None, stdout=None, stderr=None, env=None):
         fake = _FakePopen(argv=argv, stdin=stdin, stdout=stdout, stderr=stderr)
         fake.configure_early_exit(
             exit_code=1,
@@ -320,7 +320,7 @@ def test_evict_existing_runs_deactivate_first() -> None:
         )
         return completed
 
-    def _popen_factory(argv, stdin=None, stdout=None, stderr=None):
+    def _popen_factory(argv, stdin=None, stdout=None, stderr=None, env=None):
         fake = _FakePopen(argv=argv, stdin=stdin, stdout=stdout, stderr=stderr)
         # Leave _exit_code = None so Popen remains "running" and
         # activation is considered successful.
@@ -364,7 +364,7 @@ def test_deactivate_failed_raises_with_raw_output_in_details() -> None:
         )
         return completed
 
-    def _popen_factory(argv, stdin=None, stdout=None, stderr=None):
+    def _popen_factory(argv, stdin=None, stdout=None, stderr=None, env=None):
         fake = _FakePopen(argv=argv, stdin=stdin, stdout=stdout, stderr=stderr)
         return fake
 
@@ -544,5 +544,72 @@ def test_disconnect_is_noop_when_not_connected() -> None:
     transport = UefiIpmiSolTransport(credential=cred)
     # No exception should escape.
     transport.disconnect()
+    testbase.assert_false(transport.connected)
+    return
+
+
+
+# ---------------------------------------------------------------------------
+# MYT-390 / MYT-579 / MYT-666
+# ---------------------------------------------------------------------------
+
+def test_use_pyghmi_raises_configuration_error() -> None:
+    """
+        MYT-390 (D20): the pyghmi backend never worked and was removed;
+        asking for it is a configuration error.
+    """
+    from ccai.errors.exceptions import ConfigurationError
+
+    with testbase.raises(ConfigurationError):
+        UefiIpmiSolTransport(credential=_build_credential(), use_pyghmi=True)
+    return
+
+def test_password_is_passed_through_the_environment() -> None:
+    """
+        MYT-666: the BMC password is not on the ipmitool command line
+        (readable via /proc/<pid>/cmdline); ``-E`` reads IPMI_PASSWORD.
+    """
+    _FakePopen.instances = []
+    transport = UefiIpmiSolTransport(credential=_build_credential())
+    captured_env: List[dict] = []
+
+    def _popen_factory(argv, stdin=None, stdout=None, stderr=None, env=None):
+        captured_env.append(dict(env) if env is not None else {})
+        fake = _FakePopen(argv=argv, stdin=stdin, stdout=stdout, stderr=stderr)
+        return fake
+
+    with mock.patch("subprocess.Popen", side_effect=_popen_factory):
+        transport.connect()
+
+    argv = _FakePopen.instances[0].argv
+    testbase.assert_true("secret" not in argv)
+    testbase.assert_true("-P" not in argv)
+    testbase.assert_true("-E" in argv)
+    testbase.assert_equal(captured_env[0].get("IPMI_PASSWORD"), "secret")
+    transport.disconnect()
+    return
+
+def test_recv_raises_connection_error_when_ipmitool_exits() -> None:
+    """
+        MYT-579: a readable stdout that yields no bytes is end of file;
+        the session is gone, so recv_until raises ConnectionError
+        instead of spinning until its timeout.
+    """
+    _FakePopen.instances = []
+    transport = _make_connected_transport()
+    fake = transport._process  # type: ignore[attr-defined]
+    fake._exit_code = 1  # type: ignore[union-attr]
+    fake._early_exit_stderr = b"Error: Unable to establish IPMI v2 / RMCP+ session"  # type: ignore[union-attr]
+    fake.stderr = _NonClosingBytesIO(b"Error: Unable to establish IPMI v2 / RMCP+ session")  # type: ignore[union-attr]
+
+    def _always_ready(rlist, wlist, xlist, timeout=None):
+        rtnval = (list(rlist), [], [])
+        return rtnval
+
+    with mock.patch("ccai.protocols.uefi.uefiipmisoltransport.select.select", side_effect=_always_ready):
+        with testbase.raises(ConnectionError) as cm:
+            transport.recv_until(pattern=b"Shell>", timeout=5.0)
+
+    testbase.assert_true("RMCP+" in str(cm.exception))
     testbase.assert_false(transport.connected)
     return

@@ -558,3 +558,44 @@ def test_validate_pair_detects_lba_mismatch() -> None:
     joined_details = "\n".join(caught.exception.details)
     testbase.assert_true("my_lba" in joined_details or "alternate_lba" in joined_details)
     return
+
+
+# ---------------------------------------------------------------------------
+# MYT-764: PartitionName bytes after the NUL terminator are ignored
+# ---------------------------------------------------------------------------
+
+def test_gpt_name_with_stale_tail_after_nul() -> None:
+    """
+        MYT-764: an unpaired surrogate after the terminator raised
+        UnicodeDecodeError and aborted GPT parsing.
+    """
+    import struct as _struct
+
+    from ccai.protocols.uefi.uefigpt import GptPartitionEntry
+
+    name_field = "ESP".encode("utf-16-le") + b"\x00\x00" + b"\x00\xd8"
+    name_field = name_field + b"\x00" * (72 - len(name_field))
+    entry = (uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b").bytes_le
+             + uuid.UUID("0f0e0d0c-0b0a-0908-0706-050403020100").bytes_le
+             + _struct.pack("<QQQ", 2048, 206847, 0) + name_field)
+
+    testbase.assert_equal(GptPartitionEntry.from_bytes(entry).partition_name, "ESP")
+    return
+
+def test_gpt_name_invalid_before_nul_raises_uefi_error() -> None:
+    """
+        MYT-764: an invalid name before the terminator is a UefiError, not
+        a bare UnicodeDecodeError.
+    """
+    import struct as _struct
+
+    from ccai.protocols.uefi.uefigpt import GptPartitionEntry
+
+    name_field = b"\x00\xd8" + b"\x00" * 70
+    entry = (uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b").bytes_le
+             + uuid.UUID("0f0e0d0c-0b0a-0908-0706-050403020100").bytes_le
+             + _struct.pack("<QQQ", 2048, 206847, 0) + name_field)
+
+    with testbase.raises(UefiError):
+        GptPartitionEntry.from_bytes(entry)
+    return

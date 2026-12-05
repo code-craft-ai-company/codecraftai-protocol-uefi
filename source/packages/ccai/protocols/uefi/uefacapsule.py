@@ -11,8 +11,8 @@
                :class:`CapsuleDelivery` transport-dispatching facade that
                routes delivery to the caller-configured
                :class:`UefiAgent` (``ssh-host`` via
-               ``/dev/efi_capsule_loader`` with ``fwupdmgr`` fallback,
-               ``redfish`` via the ``UpdateService.SimpleUpdate``
+               ``/dev/efi_capsule_loader`` (unsupported without it),
+               ``redfish`` via the UpdateService ``MultipartHttpPushUri``
                multipart endpoint, and ``serial`` / ``ipmi-sol`` refused
                with a :class:`UefiCapsuleError`); and the
                :class:`CapsuleReport` reader that enumerates
@@ -35,13 +35,20 @@ __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
 
+import datetime
 import hashlib
+import io
+import json
 import os
+import re
+import shlex
+import struct
 import uuid
 
 from dataclasses import dataclass
 from typing import Any, List, Optional, Tuple
 
+from ccai.errors.exceptions import ConfigurationError
 from ccai.protocols.uefi.uefiaspects import (
     DEFAULT_CMD_ASPECTS,
     UefiCmdAspects,
@@ -53,6 +60,7 @@ from ccai.protocols.uefi.uefiguids import EFI_CAPSULE_REPORT_GUID
 from ccai.protocols.uefi.uefihelpers import (
     pack_u16_le,
     pack_u32_le,
+    pack_u64_le,
     unpack_u16_le,
     unpack_u32_le,
     unpack_u64_le,
@@ -67,9 +75,15 @@ __all__ = [
     "CapsuleHeader",
     "CapsuleReport",
     "CapsuleReportEntry",
+    "CapsuleResultFmp",
+    "EFI_FIRMWARE_MANAGEMENT_CAPSULE_ID_GUID",
+    "FMP_CAPSULE_HEADER_VERSION",
+    "FMP_CAPSULE_IMAGE_HEADER_SIZE",
+    "FMP_CAPSULE_IMAGE_HEADER_VERSION",
     "FMP_PAYLOAD_SIGNATURE",
     "FMP_PAYLOAD_VERSION",
     "FmpCapsuleHeader",
+    "FmpCapsuleImageHeader",
     "FmpPayloadHeader",
     "CAPSULE_FLAGS_INITIATE_RESET",
     "CAPSULE_FLAGS_PERSIST_ACROSS_RESET",
@@ -93,15 +107,41 @@ CAPSULE_FLAGS_INITIATE_RESET: int = 0x00040000
 # Fixed on-wire sizes per UEFI §8.5.3.2 and §23.3
 # ---------------------------------------------------------------------------
 
-CAPSULE_HEADER_SIZE: int = 32
+# EFI_CAPSULE_HEADER is 28 bytes (UEFI 2.10 sec. 8.5.3); a larger
+# HeaderSize carries an extended header that is preserved verbatim.
+CAPSULE_HEADER_SIZE: int = 28
 FMP_CAPSULE_HEADER_FIXED_SIZE: int = 8
+FMP_CAPSULE_HEADER_VERSION: int = 1
+FMP_CAPSULE_IMAGE_HEADER_SIZE: int = 48
+FMP_CAPSULE_IMAGE_HEADER_VERSION: int = 3
 FMP_PAYLOAD_HEADER_SIZE: int = 16
+
+# EFI_FIRMWARE_MANAGEMENT_CAPSULE_ID_GUID (UEFI 2.10 sec. 23.3.1): the
+# CapsuleGuid of every FMP-format capsule.
+EFI_FIRMWARE_MANAGEMENT_CAPSULE_ID_GUID: uuid.UUID = uuid.UUID("6dcbd5ed-e82d-4c44-bda1-7194199ad92a")
 
 FMP_PAYLOAD_SIGNATURE: bytes = b"MSS1"
 FMP_PAYLOAD_VERSION: int = 0x00000001
 
+# UEFI 2.10 sec. 8.5.6.1 record sizes.
+_CAPSULE_RESULT_HEADER_SIZE: int = 0x30
+_CAPSULE_RESULT_FMP_FIXED_SIZE: int = 20
+
+_MAX_U64: int = 0xFFFFFFFFFFFFFFFF
 _MAX_U32: int = 0xFFFFFFFF
 _MAX_U16: int = 0xFFFF
+_MAX_U8: int = 0xFF
+
+# Report variables are 'Capsule0000'..'CapsuleFFFF'; 'CapsuleMax' and
+# 'CapsuleLast' (UEFI 2.10 sec. 8.5.6) hold names, not records.
+_CAPSULE_REPORT_NAME_REGEX = re.compile(r"^Capsule[0-9A-Fa-f]{4}$")
+
+# Raw bytes per staging command on ssh-host; base64 grows this by 4/3,
+# which stays well under Linux MAX_ARG_STRLEN (128 KiB) for 'sh -c'.
+_SSH_HOST_STAGE_CHUNK_SIZE: int = 48 * 1024
+
+# DSP0266 UpdateService; MultipartHttpPushUri is read from it.
+_REDFISH_UPDATE_SERVICE_PATH: str = "/redfish/v1/UpdateService"
 
 
 # ---------------------------------------------------------------------------
@@ -113,7 +153,7 @@ class CapsuleHeader:
     """
         EFI_CAPSULE_HEADER per UEFI Specification §8.5.3.2.
 
-        Layout (32 bytes total):
+        Layout (28 bytes, UEFI 2.10 sec. 8.5.3):
 
         ============  ====  ===============
          Offset        Size Field
@@ -122,10 +162,10 @@ class CapsuleHeader:
          0x10           4   HeaderSize  (UINT32, little-endian)
          0x14           4   Flags       (UINT32, little-endian)
          0x18           4   CapsuleImageSize (UINT32, little-endian)
-         0x1C           4   Reserved (zero-filled, present so that the
-                            on-wire header is 32 bytes which matches
-                            every EDK2 vector we have targeted)
         ============  ====  ===============
+
+        Bytes ``0x1C .. HeaderSize`` are an extended header; they are
+        kept in :attr:`extended_header` and re-emitted verbatim.
 
         :ivar capsule_guid: The capsule identifier GUID placed at
                             offset 0.
@@ -134,12 +174,16 @@ class CapsuleHeader:
                      ``CAPSULE_FLAGS_*`` module-level constants.
         :ivar capsule_image_size: Total size of the capsule image,
                                   including the header itself.
+        :ivar extended_header: Bytes between the 28-byte header and
+                               ``header_size``; zero-filled on output
+                               when shorter than that gap.
     """
 
     capsule_guid: uuid.UUID
     header_size: int
     flags: int
     capsule_image_size: int
+    extended_header: bytes = b""
 
     CAPSULE_FLAGS_PERSIST_ACROSS_RESET = CAPSULE_FLAGS_PERSIST_ACROSS_RESET
     CAPSULE_FLAGS_POPULATE_SYSTEM_TABLE = CAPSULE_FLAGS_POPULATE_SYSTEM_TABLE
@@ -147,9 +191,10 @@ class CapsuleHeader:
 
     def to_bytes(self) -> bytes:
         """
-            Serialize the capsule header as a 32-byte UEFI on-wire buffer.
+            Serialize the capsule header: the 28 fixed bytes followed by
+            :attr:`extended_header`.
 
-            :returns: The header bytes (length == 32).
+            :returns: The header bytes.
             :raises: UefiCapsuleError
         """
         if not isinstance(self.capsule_guid, uuid.UUID):
@@ -191,16 +236,26 @@ class CapsuleHeader:
         header_size_bytes = pack_u32_le(value=self.header_size)
         flags_bytes = pack_u32_le(value=self.flags)
         image_size_bytes = pack_u32_le(value=self.capsule_image_size)
-        reserved_bytes = pack_u32_le(value=0)
 
-        rtnval = guid_bytes + header_size_bytes + flags_bytes + image_size_bytes + reserved_bytes
+        extended_bytes = bytes(self.extended_header)
+        if CAPSULE_HEADER_SIZE + len(extended_bytes) > self.header_size:
+            err_msg_lines = [
+                "CapsuleHeader.to_bytes: 'extended_header' does not fit inside 'header_size'.",
+                "HEADER_SIZE: {}".format(self.header_size),
+                "EXTENDED_HEADER_LENGTH: {}".format(len(extended_bytes)),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiCapsuleError(err_msg) from None
+
+        rtnval = guid_bytes + header_size_bytes + flags_bytes + image_size_bytes + extended_bytes
         return rtnval
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "CapsuleHeader":
         """
-            Decode a 32-byte UEFI on-wire buffer into a
-            :class:`CapsuleHeader`.
+            Decode a UEFI on-wire capsule header into a
+            :class:`CapsuleHeader`.  When ``data`` reaches ``HeaderSize``
+            the extended header bytes are kept.
 
             :param data: A :class:`bytes`-like buffer whose length is at
                          least :data:`CAPSULE_HEADER_SIZE`.
@@ -246,11 +301,16 @@ class CapsuleHeader:
         flags = unpack_u32_le(buf=flags_slice)
         capsule_image_size = unpack_u32_le(buf=image_size_slice)
 
+        extended_header = b""
+        if header_size > CAPSULE_HEADER_SIZE and observed_length >= header_size:
+            extended_header = buffer[CAPSULE_HEADER_SIZE:header_size]
+
         rtnval = cls(
             capsule_guid=capsule_guid,
             header_size=header_size,
             flags=flags,
             capsule_image_size=capsule_image_size,
+            extended_header=extended_header,
         )
         return rtnval
 
@@ -272,7 +332,7 @@ class FmpCapsuleHeader:
          0x00           4   Version (UINT32, little-endian)
          0x04           2   EmbeddedDriverCount (UINT16)
          0x06           2   PayloadItemCount (UINT16)
-         0x08           4*N ItemOffsetList[N] (UINT32[] LE)
+         0x08           8*N ItemOffsetList[N] (UINT64[] LE)
         ============  ====  =================================
 
         ``N`` is ``embedded_driver_count + payload_item_count``.  The
@@ -336,9 +396,9 @@ class FmpCapsuleHeader:
             raise UefiCapsuleError(err_msg) from None
 
         for index, offset in enumerate(self.item_offsets):
-            if offset < 0 or offset > _MAX_U32:
+            if offset < 0 or offset > _MAX_U64:
                 err_msg_lines = [
-                    "FmpCapsuleHeader.to_bytes: item offset is out of range for UINT32.",
+                    "FmpCapsuleHeader.to_bytes: item offset is out of range for UINT64.",
                     "INDEX: {}".format(index),
                     "OBSERVED: {}".format(offset),
                 ]
@@ -351,7 +411,7 @@ class FmpCapsuleHeader:
 
         offsets_bytes = b""
         for offset in self.item_offsets:
-            offsets_bytes = offsets_bytes + pack_u32_le(value=offset)
+            offsets_bytes = offsets_bytes + pack_u64_le(value=offset)
 
         rtnval = version_bytes + edc_bytes + pic_bytes + offsets_bytes
         return rtnval
@@ -390,7 +450,7 @@ class FmpCapsuleHeader:
         payload_item_count = unpack_u16_le(buf=buffer[6:8])
 
         total_items = embedded_driver_count + payload_item_count
-        array_bytes_needed = total_items * 4
+        array_bytes_needed = total_items * 8
         if len(buffer) < FMP_CAPSULE_HEADER_FIXED_SIZE + array_bytes_needed:
             err_msg_lines = [
                 "FmpCapsuleHeader.from_bytes: buffer is shorter than the declared offset array.",
@@ -402,9 +462,9 @@ class FmpCapsuleHeader:
 
         offsets_list: List[int] = []
         for index in range(total_items):
-            start = FMP_CAPSULE_HEADER_FIXED_SIZE + (index * 4)
-            end = start + 4
-            entry = unpack_u32_le(buf=buffer[start:end])
+            start = FMP_CAPSULE_HEADER_FIXED_SIZE + (index * 8)
+            end = start + 8
+            entry = unpack_u64_le(buf=buffer[start:end])
             offsets_list.append(entry)
 
         rtnval = cls(
@@ -412,6 +472,124 @@ class FmpCapsuleHeader:
             embedded_driver_count=embedded_driver_count,
             payload_item_count=payload_item_count,
             item_offsets=tuple(offsets_list),
+        )
+        return rtnval
+
+
+# ---------------------------------------------------------------------------
+# FmpCapsuleImageHeader
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class FmpCapsuleImageHeader:
+    """
+        EFI_FIRMWARE_MANAGEMENT_CAPSULE_IMAGE_HEADER (version 3) per UEFI
+        2.10 sec. 23.3.2; it precedes every FMP payload item.
+
+        ============  ====  =================================
+         Offset        Size Field
+        ============  ====  =================================
+         0x00           4   Version (UINT32) = 3
+         0x04          16   UpdateImageTypeId (EFI_GUID)
+         0x14           1   UpdateImageIndex (UINT8)
+         0x15           3   reserved_bytes
+         0x18           4   UpdateImageSize (UINT32)
+         0x1C           4   UpdateVendorCodeSize (UINT32)
+         0x20           8   UpdateHardwareInstance (UINT64)
+         0x28           8   ImageCapsuleSupport (UINT64)
+        ============  ====  =================================
+
+        :ivar update_image_type_id: The FMP ImageTypeId the payload targets.
+        :ivar update_image_index: The FMP image index (1-based).
+        :ivar update_image_size: Size of the image that follows the header
+                                 (here the ``MSS1`` header plus payload).
+        :ivar update_vendor_code_size: Size of vendor code after the image.
+        :ivar update_hardware_instance: Hardware instance; 0 matches any.
+        :ivar image_capsule_support: ImageCapsuleSupport bits.
+        :ivar version: Header version.
+    """
+
+    update_image_type_id: uuid.UUID
+    update_image_index: int
+    update_image_size: int
+    update_vendor_code_size: int = 0
+    update_hardware_instance: int = 0
+    image_capsule_support: int = 0
+    version: int = FMP_CAPSULE_IMAGE_HEADER_VERSION
+
+    def to_bytes(self) -> bytes:
+        """
+            Serialize the image header.
+
+            :returns: The 48 header bytes.
+            :raises: UefiCapsuleError
+        """
+        limits = [
+            ("version", self.version, _MAX_U32),
+            ("update_image_index", self.update_image_index, _MAX_U8),
+            ("update_image_size", self.update_image_size, _MAX_U32),
+            ("update_vendor_code_size", self.update_vendor_code_size, _MAX_U32),
+            ("update_hardware_instance", self.update_hardware_instance, _MAX_U64),
+            ("image_capsule_support", self.image_capsule_support, _MAX_U64),
+        ]
+        for field_name, value, maximum in limits:
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0 or value > maximum:
+                err_msg_lines = [
+                    "FmpCapsuleImageHeader.to_bytes: '{}' is out of range.".format(field_name),
+                    "EXPECTED: 0 <= value <= 0x{:X}".format(maximum),
+                    "OBSERVED: {!r}".format(value),
+                ]
+                err_msg = os.linesep.join(err_msg_lines)
+                raise UefiCapsuleError(err_msg) from None
+
+        if not isinstance(self.update_image_type_id, uuid.UUID):
+            err_msg_lines = [
+                "FmpCapsuleImageHeader.to_bytes: 'update_image_type_id' must be a uuid.UUID.",
+                "GOT: value={!r}".format(self.update_image_type_id),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiCapsuleError(err_msg) from None
+
+        rtnval = (
+            pack_u32_le(value=self.version)
+            + guid_to_bytes(self.update_image_type_id)
+            + bytes([self.update_image_index, 0, 0, 0])
+            + pack_u32_le(value=self.update_image_size)
+            + pack_u32_le(value=self.update_vendor_code_size)
+            + pack_u64_le(value=self.update_hardware_instance)
+            + pack_u64_le(value=self.image_capsule_support)
+        )
+        return rtnval
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "FmpCapsuleImageHeader":
+        """
+            Decode a version 3 image header.
+
+            :param data: A bytes-like buffer of at least
+                         :data:`FMP_CAPSULE_IMAGE_HEADER_SIZE` bytes.
+
+            :returns: The decoded header.
+            :raises: UefiCapsuleError
+        """
+        buffer = bytes(data)
+        if len(buffer) < FMP_CAPSULE_IMAGE_HEADER_SIZE:
+            err_msg_lines = [
+                "FmpCapsuleImageHeader.from_bytes: buffer is shorter than a version 3 image header.",
+                "EXPECTED: length >= {}".format(FMP_CAPSULE_IMAGE_HEADER_SIZE),
+                "OBSERVED: length={}".format(len(buffer)),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiCapsuleError(err_msg) from None
+
+        rtnval = cls(
+            version=unpack_u32_le(buf=buffer[0:4]),
+            update_image_type_id=guid_from_bytes(b=buffer[4:20]),
+            update_image_index=buffer[20],
+            update_image_size=unpack_u32_le(buf=buffer[24:28]),
+            update_vendor_code_size=unpack_u32_le(buf=buffer[28:32]),
+            update_hardware_instance=unpack_u64_le(buf=buffer[32:40]),
+            image_capsule_support=unpack_u64_le(buf=buffer[40:48]),
         )
         return rtnval
 
@@ -589,7 +767,16 @@ class Capsule:
         buffer = bytes(data)
         observed_length = len(buffer)
 
-        header = CapsuleHeader.from_bytes(data=buffer[0:CAPSULE_HEADER_SIZE])
+        header = CapsuleHeader.from_bytes(data=buffer)
+
+        if header.header_size < CAPSULE_HEADER_SIZE or header.header_size > observed_length:
+            err_msg_lines = [
+                "Capsule.from_bytes: 'header_size' is outside the buffer.",
+                "HEADER_SIZE: {}".format(header.header_size),
+                "OBSERVED_LENGTH: {}".format(observed_length),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiCapsuleError(err_msg) from None
 
         if header.capsule_image_size != observed_length:
             err_msg_lines = [
@@ -624,11 +811,10 @@ class Capsule:
 
         body_bytes = bytes(self.body)
 
-        # Header padding preserves the declared header_size when a
-        # caller-supplied vendor payload precedes the body.  In the
-        # common case header.header_size == CAPSULE_HEADER_SIZE and the
-        # padding is empty.
-        padding_length = self.header.header_size - CAPSULE_HEADER_SIZE
+        # The extended header is re-emitted verbatim by
+        # CapsuleHeader.to_bytes; zero padding covers only a declared
+        # header_size that no extended bytes fill.
+        padding_length = self.header.header_size - len(header_bytes)
         if padding_length < 0:
             err_msg_lines = [
                 "Capsule.to_bytes: 'header.header_size' is smaller than CAPSULE_HEADER_SIZE.",
@@ -714,6 +900,9 @@ class CapsuleBuilder:
         self._fmp_payload: Optional[bytes] = None
         self._fmp_fw_version: int = 0
         self._fmp_lowest_supported: int = 0
+        self._fmp_image_type_id: Optional[uuid.UUID] = None
+        self._fmp_image_index: int = 1
+        self._fmp_hardware_instance: int = 0
         self._raw_body: Optional[bytes] = None
         return
 
@@ -749,18 +938,24 @@ class CapsuleBuilder:
         return rtnval
 
     def with_fmp_payload(self, fw_version: int, lowest_supported: int,
-                               payload: bytes) -> "CapsuleBuilder":
+                               payload: bytes, *,
+                               update_image_type_id: Optional[uuid.UUID] = None,
+                               update_image_index: int = 1,
+                               update_hardware_instance: int = 0) -> "CapsuleBuilder":
         """
             Wrap ``payload`` in the FMP capsule/payload envelope per
-            §23.3 so that the assembled capsule is consumable by the
-            target's :class:`EFI_FIRMWARE_MANAGEMENT_PROTOCOL`.
+            UEFI 2.10 sec. 23.3 so that the assembled capsule is
+            consumable by the target's EFI_FIRMWARE_MANAGEMENT_PROTOCOL.
+            The builder must have been created with
+            :data:`EFI_FIRMWARE_MANAGEMENT_CAPSULE_ID_GUID`.
 
             The resulting body is laid out as:
 
             * :class:`FmpCapsuleHeader` (version=1, no drivers, one
-              payload item);
-            * One item offset pointing just past the FMP capsule
-              header;
+              payload item, one UINT64 item offset);
+            * :class:`FmpCapsuleImageHeader` (version 3) naming the
+              target image, with ``UpdateImageSize`` covering the next
+              two parts;
             * :class:`FmpPayloadHeader` (``MSS1``, version, lowest
               supported version);
             * Raw ``payload`` bytes.
@@ -770,10 +965,55 @@ class CapsuleBuilder:
             :param lowest_supported: Minimum firmware version the
                                      payload may overwrite.  UINT32.
             :param payload: Raw vendor payload bytes.
+            :param update_image_type_id: Required.  The ImageTypeId of the
+                                         FMP image to update (from the
+                                         ESRT / GetImageInfo).
+            :param update_image_index: The FMP image index (1-based).
+            :param update_hardware_instance: The hardware instance; 0
+                                             matches any instance.
 
             :returns: ``self``, for fluent chaining.
-            :raises: UefiCapsuleError
+            :raises: UefiCapsuleError, ConfigurationError
         """
+        if update_image_type_id is None:
+            err_msg_lines = [
+                "CapsuleBuilder.with_fmp_payload: 'update_image_type_id' is required.",
+                "HINT: pass update_image_type_id=<ESRT FwClass GUID> (and update_image_index / "
+                "update_hardware_instance when the device has several); a capsule without an "
+                "EFI_FIRMWARE_MANAGEMENT_CAPSULE_IMAGE_HEADER is not dispatched by firmware.",
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise ConfigurationError(err_msg) from None
+
+        if not isinstance(update_image_type_id, uuid.UUID):
+            err_msg_lines = [
+                "CapsuleBuilder.with_fmp_payload: 'update_image_type_id' must be a uuid.UUID.",
+                "GOT: value={!r} type={}".format(update_image_type_id, type(update_image_type_id).__name__),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiCapsuleError(err_msg) from None
+
+        if self._capsule_guid != EFI_FIRMWARE_MANAGEMENT_CAPSULE_ID_GUID:
+            err_msg_lines = [
+                "CapsuleBuilder.with_fmp_payload: an FMP capsule must use the FMP capsule GUID.",
+                "EXPECTED: {}".format(EFI_FIRMWARE_MANAGEMENT_CAPSULE_ID_GUID),
+                "OBSERVED: {}".format(self._capsule_guid),
+                "HINT: CapsuleBuilder(capsule_guid=EFI_FIRMWARE_MANAGEMENT_CAPSULE_ID_GUID, ...).",
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiCapsuleError(err_msg) from None
+
+        for field_name, value, maximum in (("update_image_index", update_image_index, _MAX_U8),
+                                           ("update_hardware_instance", update_hardware_instance, _MAX_U64)):
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0 or value > maximum:
+                err_msg_lines = [
+                    "CapsuleBuilder.with_fmp_payload: '{}' is out of range.".format(field_name),
+                    "EXPECTED: 0 <= value <= 0x{:X}".format(maximum),
+                    "OBSERVED: {!r}".format(value),
+                ]
+                err_msg = os.linesep.join(err_msg_lines)
+                raise UefiCapsuleError(err_msg) from None
+
         if not isinstance(fw_version, int) or isinstance(fw_version, bool):
             err_msg_lines = [
                 "CapsuleBuilder.with_fmp_payload: 'fw_version' must be an int.",
@@ -825,6 +1065,9 @@ class CapsuleBuilder:
         self._fmp_fw_version = fw_version
         self._fmp_lowest_supported = lowest_supported
         self._fmp_payload = bytes(payload)
+        self._fmp_image_type_id = update_image_type_id
+        self._fmp_image_index = update_image_index
+        self._fmp_hardware_instance = update_hardware_instance
 
         rtnval = self
         return rtnval
@@ -836,12 +1079,13 @@ class CapsuleBuilder:
 
             :returns: The serialized body.
         """
-        if self._fmp_payload is not None:
-            fmp_fixed_size = FMP_CAPSULE_HEADER_FIXED_SIZE + 4  # one offset entry
-            item_offset = fmp_fixed_size
+        if self._fmp_payload is not None and self._fmp_image_type_id is not None:
+            # One UINT64 offset entry; offsets count from the start of the
+            # FMP capsule header.
+            item_offset = FMP_CAPSULE_HEADER_FIXED_SIZE + 8
 
             fmp_header = FmpCapsuleHeader(
-                version=FMP_PAYLOAD_VERSION,
+                version=FMP_CAPSULE_HEADER_VERSION,
                 embedded_driver_count=0,
                 payload_item_count=1,
                 item_offsets=(item_offset,),
@@ -855,8 +1099,14 @@ class CapsuleBuilder:
 
             fmp_header_bytes = fmp_header.to_bytes()
             payload_header_bytes = payload_header.to_bytes()
+            image_header = FmpCapsuleImageHeader(
+                update_image_type_id=self._fmp_image_type_id,
+                update_image_index=self._fmp_image_index,
+                update_image_size=len(payload_header_bytes) + len(self._fmp_payload),
+                update_hardware_instance=self._fmp_hardware_instance,
+            )
 
-            rtnval = fmp_header_bytes + payload_header_bytes + self._fmp_payload
+            rtnval = fmp_header_bytes + image_header.to_bytes() + payload_header_bytes + self._fmp_payload
             return rtnval
 
         if self._raw_body is not None:
@@ -902,26 +1152,52 @@ class CapsuleBuilder:
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
+class CapsuleResultFmp:
+    """
+        EFI_CAPSULE_RESULT_VARIABLE_FMP per UEFI 2.10 sec. 8.5.6.1; it
+        follows the result header when the capsule was an FMP capsule.
+
+        :ivar version: Structure version (0x1).
+        :ivar payload_index: Index of the payload within the FMP capsule.
+        :ivar update_image_index: The UpdateImageIndex of the payload.
+        :ivar update_image_type_id: The UpdateImageTypeId of the payload.
+        :ivar capsule_file_name: CapsuleFileName (empty unless delivered
+                                 from a file on mass storage).
+        :ivar capsule_target: CapsuleTarget (device path text of the
+                              target, empty when not reported).
+    """
+
+    version: int
+    payload_index: int
+    update_image_index: int
+    update_image_type_id: uuid.UUID
+    capsule_file_name: str = ""
+    capsule_target: str = ""
+
+
+@dataclass(frozen=True)
 class CapsuleReportEntry:
     """
-        Decoded record from an ``EFI_CAPSULE_REPORT_GUID`` variable per
-        UEFI §8.5.6.  The canonical variable name is ``Capsule####``.
+        Decoded ``Capsule####`` record under ``EFI_CAPSULE_REPORT_GUID``
+        per UEFI 2.10 sec. 8.5.6.1 (EFI_CAPSULE_RESULT_VARIABLE_HEADER plus
+        the optional EFI_CAPSULE_RESULT_VARIABLE_FMP).
 
-        :ivar capsule_guid: The GUID of the capsule the record describes.
-        :ivar capsule_status: The raw EFI_STATUS the firmware reported.
+        :ivar capsule_guid: CapsuleGuid of the processed capsule.
+        :ivar capsule_status: CapsuleStatus, the full 64-bit EFI_STATUS.
                               Zero indicates success.
-        :ivar capsule_processed: ``True`` when the firmware reports that
-                                 the capsule was processed.
-        :ivar last_attempt_version: The FMP ``LastAttemptVersion``
-                                    reported alongside the status.
-        :ivar last_attempt_status: The FMP ``LastAttemptStatus``.
+        :ivar capsule_processed: ``True`` when CapsuleProcessed holds a
+                                 time (a zeroed EFI_TIME means not
+                                 processed).
+        :ivar processed_time: CapsuleProcessed as an aware datetime, or
+                              ``None`` when zeroed.
+        :ivar fmp: The FMP result record, or ``None`` when absent.
     """
 
     capsule_guid: uuid.UUID
     capsule_status: int
     capsule_processed: bool
-    last_attempt_version: int
-    last_attempt_status: int
+    processed_time: Optional[datetime.datetime] = None
+    fmp: Optional[CapsuleResultFmp] = None
 
     @property
     def is_success(self) -> bool:
@@ -992,7 +1268,7 @@ class CapsuleReport:
             for variable_name, vendor_guid in enumeration:
                 if vendor_guid != EFI_CAPSULE_REPORT_GUID:
                     continue
-                if not variable_name.startswith("Capsule"):
+                if _CAPSULE_REPORT_NAME_REGEX.match(variable_name) is None:
                     continue
 
                 record_variable = self._variables.get_variable(
@@ -1007,7 +1283,9 @@ class CapsuleReport:
                 matching_records.append((variable_name, decoded))
         except UefiCapsuleError:
             raise
-        except BaseException as rerr:
+        except Exception as rerr:
+            # ConfigurationError / SemanticError are BaseException and
+            # propagate untranslated.
             err_msg_lines = [
                 "CapsuleReport.list_reports: failed to enumerate capsule report variables.",
                 "EXCEPTION: {!r}".format(rerr),
@@ -1022,23 +1300,24 @@ class CapsuleReport:
     @staticmethod
     def _decode_record(name: str, payload: bytes) -> CapsuleReportEntry:
         """
-            Decode a single ``EFI_CAPSULE_RESULT_VARIABLE_HEADER`` buffer
-            per §8.5.6.
+            Decode one ``Capsule####`` record per UEFI 2.10 sec. 8.5.6.1.
 
-            Layout decoded:
+            EFI_CAPSULE_RESULT_VARIABLE_HEADER:
 
             ============  ====  =================================
              Offset        Size Field
             ============  ====  =================================
-             0x00           4   VariableTotalSize (UINT32 LE)
+             0x00           4   VariableTotalSize (UINT32)
              0x04           4   Reserved
-             0x08          16   CapsuleGuid (mixed-endian)
-             0x18           8   CapsuleProcessed (BOOLEAN padded)
-             0x20           8   LastAttemptVersion (UINT32 LE,
-                                padded to 8 bytes to keep optional
-                                auxiliary fields aligned)
-             0x28           8   LastAttemptStatus (UINT32 LE)
+             0x08          16   CapsuleGuid (EFI_GUID)
+             0x18          16   CapsuleProcessed (EFI_TIME)
+             0x28           8   CapsuleStatus (EFI_STATUS)
             ============  ====  =================================
+
+            EFI_CAPSULE_RESULT_VARIABLE_FMP (optional, from 0x30):
+            Version (UINT16), PayloadIndex (UINT8), UpdateImageIndex
+            (UINT8), UpdateImageTypeId (EFI_GUID), then the NUL-terminated
+            CHAR16 CapsuleFileName and CapsuleTarget.
 
             :param name: The variable name (used only in error diagnostics).
             :param payload: The raw variable payload bytes.
@@ -1057,21 +1336,20 @@ class CapsuleReport:
 
         buffer = bytes(payload)
         observed_length = len(buffer)
-        minimum_length = 0x30
-        if observed_length < minimum_length:
+        if observed_length < _CAPSULE_RESULT_HEADER_SIZE:
             err_msg_lines = [
                 "CapsuleReport: payload is shorter than EFI_CAPSULE_RESULT_VARIABLE_HEADER.",
                 "NAME: {}".format(name),
-                "EXPECTED: length >= {}".format(minimum_length),
+                "EXPECTED: length >= {}".format(_CAPSULE_RESULT_HEADER_SIZE),
                 "OBSERVED: length={}".format(observed_length),
             ]
             err_msg = os.linesep.join(err_msg_lines)
             raise UefiCapsuleError(err_msg) from None
 
         variable_total_size = unpack_u32_le(buf=buffer[0:4])
-        if variable_total_size > observed_length:
+        if variable_total_size < _CAPSULE_RESULT_HEADER_SIZE or variable_total_size > observed_length:
             err_msg_lines = [
-                "CapsuleReport: 'VariableTotalSize' exceeds the payload length.",
+                "CapsuleReport: 'VariableTotalSize' is outside the payload.",
                 "NAME: {}".format(name),
                 "VARIABLE_TOTAL_SIZE: {}".format(variable_total_size),
                 "OBSERVED: length={}".format(observed_length),
@@ -1079,34 +1357,108 @@ class CapsuleReport:
             err_msg = os.linesep.join(err_msg_lines)
             raise UefiCapsuleError(err_msg) from None
 
-        # Reserved word at offset 0x04 is ignored.
-        try:
-            capsule_guid = guid_from_bytes(b=buffer[0x08:0x18])
-        except (TypeError, ValueError) as gerr:
-            err_msg_lines = [
-                "CapsuleReport: payload contained an invalid capsule GUID.",
-                "NAME: {}".format(name),
-                "ERROR: {!r}".format(gerr),
-            ]
-            err_msg = os.linesep.join(err_msg_lines)
-            raise UefiCapsuleError(err_msg) from gerr
+        record = buffer[:variable_total_size]
+        capsule_guid = guid_from_bytes(b=record[0x08:0x18])
+        processed_time = _decode_capsule_processed_time(name=name, raw=record[0x18:0x28])
+        capsule_status = unpack_u64_le(buf=record[0x28:0x30])
 
-        processed_field = unpack_u64_le(buf=buffer[0x18:0x20])
-        last_attempt_version_field = unpack_u64_le(buf=buffer[0x20:0x28])
-        last_attempt_status_field = unpack_u64_le(buf=buffer[0x28:0x30])
-
-        capsule_status = int(last_attempt_status_field & _MAX_U32)
-        last_attempt_version = int(last_attempt_version_field & _MAX_U32)
-        last_attempt_status = capsule_status
+        fmp: Optional[CapsuleResultFmp] = None
+        if len(record) > _CAPSULE_RESULT_HEADER_SIZE:
+            fmp = _decode_capsule_result_fmp(name=name, raw=record[_CAPSULE_RESULT_HEADER_SIZE:])
 
         rtnval = CapsuleReportEntry(
             capsule_guid=capsule_guid,
             capsule_status=capsule_status,
-            capsule_processed=(processed_field != 0),
-            last_attempt_version=last_attempt_version,
-            last_attempt_status=last_attempt_status,
+            capsule_processed=processed_time is not None,
+            processed_time=processed_time,
+            fmp=fmp,
         )
         return rtnval
+
+
+def _decode_capsule_processed_time(name: str, raw: bytes) -> Optional[datetime.datetime]:
+    """
+        Decode the CapsuleProcessed EFI_TIME (UEFI 2.10 sec. 8.3.1).  A
+        zeroed field is "not processed".  EFI_UNSPECIFIED_TIMEZONE is read
+        as UTC; otherwise Localtime = UTC - TimeZone.
+
+        :param name: The variable name (diagnostics).
+        :param raw: The 16 EFI_TIME bytes.
+
+        :returns: An aware datetime, or ``None`` for a zeroed field.
+        :raises: UefiCapsuleError
+    """
+    if raw == b"\x00" * len(raw):
+        rtnval = None
+        return rtnval
+
+    (year, month, day, hour, minute, second, _pad1, nanosecond,
+     timezone_minutes, _daylight, _pad2) = struct.unpack("<HBBBBBBIhBB", raw)
+    if timezone_minutes == 0x07FF:
+        tzinfo: datetime.tzinfo = datetime.timezone.utc
+    else:
+        tzinfo = datetime.timezone(datetime.timedelta(minutes=-timezone_minutes))
+
+    try:
+        rtnval = datetime.datetime(year, month, day, hour, minute, second,
+                                   nanosecond // 1000, tzinfo=tzinfo)
+    except (ValueError, OverflowError) as terr:
+        err_msg_lines = [
+            "CapsuleReport: CapsuleProcessed is not a valid EFI_TIME.",
+            "NAME: {}".format(name),
+            "RAW: {}".format(raw.hex()),
+        ]
+        err_msg = os.linesep.join(err_msg_lines)
+        raise UefiCapsuleError(err_msg) from terr
+    return rtnval
+
+
+def _decode_capsule_result_fmp(name: str, raw: bytes) -> CapsuleResultFmp:
+    """
+        Decode EFI_CAPSULE_RESULT_VARIABLE_FMP (UEFI 2.10 sec. 8.5.6.1).
+
+        :param name: The variable name (diagnostics).
+        :param raw: The bytes after the 0x30-byte result header.
+
+        :returns: The decoded FMP result record.
+        :raises: UefiCapsuleError
+    """
+    if len(raw) < _CAPSULE_RESULT_FMP_FIXED_SIZE:
+        err_msg_lines = [
+            "CapsuleReport: EFI_CAPSULE_RESULT_VARIABLE_FMP is truncated.",
+            "NAME: {}".format(name),
+            "EXPECTED: length >= {}".format(_CAPSULE_RESULT_FMP_FIXED_SIZE),
+            "OBSERVED: length={}".format(len(raw)),
+        ]
+        err_msg = os.linesep.join(err_msg_lines)
+        raise UefiCapsuleError(err_msg) from None
+
+    strings: List[str] = []
+    cursor = _CAPSULE_RESULT_FMP_FIXED_SIZE
+    for _ in range(2):
+        end = cursor
+        while end + 1 < len(raw) and (raw[end] != 0 or raw[end + 1] != 0):
+            end = end + 2
+        try:
+            strings.append(raw[cursor:end].decode("utf-16-le"))
+        except UnicodeDecodeError as derr:
+            err_msg_lines = [
+                "CapsuleReport: FMP result string is not valid UCS-2.",
+                "NAME: {}".format(name),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiCapsuleError(err_msg) from derr
+        cursor = min(end + 2, len(raw))
+
+    rtnval = CapsuleResultFmp(
+        version=unpack_u16_le(buf=raw[0:2]),
+        payload_index=raw[2],
+        update_image_index=raw[3],
+        update_image_type_id=guid_from_bytes(b=raw[4:20]),
+        capsule_file_name=strings[0],
+        capsule_target=strings[1],
+    )
+    return rtnval
 
 
 # ---------------------------------------------------------------------------
@@ -1122,11 +1474,10 @@ class CapsuleDelivery:
 
         * ``ssh-host`` — write the capsule bytes to
           ``/dev/efi_capsule_loader`` (the Linux kernel capsule
-          character device).  When the device is absent the backend
-          falls back to ``fwupdmgr apply`` with a temp file.
-        * ``redfish`` — POST a multipart payload to
-          ``UpdateService.SimpleUpdate`` (the
-          ``update-multipart`` subresource).
+          character device).  When the device is absent delivery is
+          unsupported and raises :class:`UefiCapsuleError`.
+        * ``redfish`` — multipart HTTP push (``UpdateFile``) to the
+          UpdateService ``MultipartHttpPushUri``.
         * ``serial`` / ``ipmi-sol`` — raise :class:`UefiCapsuleError`.
           Pre-boot capsule delivery through the UEFI Shell is out of
           scope for v1 and callers who need that path should drop the
@@ -1284,12 +1635,14 @@ class CapsuleDelivery:
                                 aspects: UefiCmdAspects) -> None:
         """
             Write the capsule bytes to ``/dev/efi_capsule_loader`` via
-            the agent's SSH-host transport, falling back to
-            ``fwupdmgr apply`` when the device is absent.
+            the agent's SSH-host transport.
 
-            The file is staged through a temp path whose contents are
-            shipped as a base64-encoded payload so that the shell layer
-            does not need a separate binary upload channel.
+            * A target without the capsule loader device raises
+              :class:`UefiCapsuleError` (unsupported); nothing is staged.
+            * The capsule is staged in a ``mktemp`` file created under
+              ``umask 077``, appended in base64 chunks that each fit one
+              ``execve`` argument, and verified by SHA-256 before it is
+              written to the loader.  The staging file is always removed.
 
             :param capsule: The capsule to deliver.
             :param aspects: The resolved aspects for this call.
@@ -1297,96 +1650,166 @@ class CapsuleDelivery:
             :raises: UefiCapsuleError
         """
         capsule_bytes = capsule.to_bytes()
-        encoded = _encode_base64(data=capsule_bytes)
-        temp_path = "/tmp/codecraftai-capsule-{}.cap".format(capsule.header.capsule_guid)
 
-        probe_status, probe_stdout, probe_stderr = self._agent.run_cmd(
+        probe_status, _, _ = self._agent.run_cmd(
             command="test -c /dev/efi_capsule_loader",
             aspects=aspects,
         )
-
-        stage_command = "printf '%s' '{enc}' | base64 -d > {path}".format(
-            enc=encoded, path=temp_path,
-        )
-        stage_status, stage_stdout, stage_stderr = self._agent.run_cmd(
-            command=stage_command,
-            aspects=aspects,
-        )
-        if stage_status != 0:
+        if probe_status != 0:
             err_msg_lines = [
-                "CapsuleDelivery: failed to stage capsule on the target.",
-                "COMMAND: {}".format(stage_command),
-                "STATUS: {}".format(stage_status),
-            ]
-            err_msg = os.linesep.join(err_msg_lines)
-            raise UefiCapsuleError(err_msg) from None
-
-        if probe_status == 0:
-            apply_command = "dd if={path} of=/dev/efi_capsule_loader bs={size} count=1".format(
-                path=temp_path, size=len(capsule_bytes),
-            )
-        else:
-            apply_command = "fwupdmgr apply {path} --allow-reinstall".format(path=temp_path)
-
-        apply_status, apply_stdout, apply_stderr = self._agent.run_cmd(
-            command=apply_command,
-            aspects=aspects,
-        )
-
-        if apply_status != 0:
-            err_msg_lines = [
-                "CapsuleDelivery: capsule apply command returned a non-zero status.",
+                "CapsuleDelivery: capsule delivery is unsupported on this target.",
                 "TRANSPORT: ssh-host",
-                "COMMAND: {}".format(apply_command),
-                "STATUS: {}".format(apply_status),
+                "DETAIL: /dev/efi_capsule_loader is not present (CONFIG_EFI_CAPSULE_LOADER).",
                 "CAPSULE_GUID: {}".format(capsule.header.capsule_guid),
-                "CAPSULE_SIZE: {}".format(len(capsule_bytes)),
+                "HINT: load the capsule-loader module or stage the capsule on the ESP and set OsIndications.",
             ]
             err_msg = os.linesep.join(err_msg_lines)
             raise UefiCapsuleError(err_msg) from None
+
+        temp_path = self._make_ssh_host_staging_file(aspects=aspects)
+        quoted_path = shlex.quote(temp_path)
+        try:
+            for offset in range(0, len(capsule_bytes), _SSH_HOST_STAGE_CHUNK_SIZE):
+                chunk = capsule_bytes[offset:offset + _SSH_HOST_STAGE_CHUNK_SIZE]
+                stage_command = "printf '%s' '{enc}' | base64 -d >> {path}".format(
+                    enc=_encode_base64(data=chunk), path=quoted_path,
+                )
+                self._run_ssh_host_checked(command=stage_command, summary="stage capsule chunk",
+                                           capsule=capsule, aspects=aspects,
+                                           extra=["OFFSET: {}".format(offset)])
+
+            verify_command = "sha256sum < {path}".format(path=quoted_path)
+            verify_stdout = self._run_ssh_host_checked(command=verify_command, summary="verify staged capsule",
+                                                       capsule=capsule, aspects=aspects)
+            observed_digest = verify_stdout.strip().split(" ")[0].lower() if verify_stdout.strip() != "" else ""
+            if observed_digest != capsule.sha256:
+                err_msg_lines = [
+                    "CapsuleDelivery: the staged capsule does not match the capsule bytes.",
+                    "TRANSPORT: ssh-host",
+                    "EXPECTED_SHA256: {}".format(capsule.sha256),
+                    "OBSERVED_SHA256: {!r}".format(observed_digest),
+                ]
+                err_msg = os.linesep.join(err_msg_lines)
+                raise UefiCapsuleError(err_msg) from None
+
+            apply_command = "dd if={path} of=/dev/efi_capsule_loader bs={size} count=1".format(
+                path=quoted_path, size=len(capsule_bytes),
+            )
+            self._run_ssh_host_checked(command=apply_command, summary="capsule apply command returned a non-zero status",
+                                       capsule=capsule, aspects=aspects)
+        finally:
+            self._agent.run_cmd(command="rm -f -- {path}".format(path=quoted_path), aspects=aspects)
 
         return
+
+    def _make_ssh_host_staging_file(self, aspects: UefiCmdAspects) -> str:
+        """
+            Create a private staging file on the target.
+
+            :param aspects: The resolved aspects for this call.
+
+            :returns: The path ``mktemp`` printed.
+            :raises: UefiCapsuleError
+        """
+        command = "umask 077 && mktemp /tmp/codecraftai-capsule.XXXXXXXXXX"
+        status, stdout, stderr = self._agent.run_cmd(command=command, aspects=aspects)
+        lines = [line.strip() for line in stdout.splitlines() if line.strip() != ""]
+        if status != 0 or len(lines) != 1 or not lines[0].startswith("/"):
+            err_msg_lines = [
+                "CapsuleDelivery: failed to create a staging file on the target.",
+                "COMMAND: {}".format(command),
+                "STATUS: {}".format(status),
+                "STDOUT: {!r}".format(stdout),
+                "STDERR: {!r}".format(stderr),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiCapsuleError(err_msg) from None
+
+        rtnval = lines[0]
+        return rtnval
+
+    def _run_ssh_host_checked(self, command: str, summary: str, capsule: Capsule,
+                                    aspects: UefiCmdAspects,
+                                    extra: Optional[List[str]] = None) -> str:
+        """
+            Run one ssh-host command and raise on a non-zero status.
+
+            :param command: The command line.
+            :param summary: What the command does, for the error message.
+            :param capsule: The capsule being delivered.
+            :param aspects: The resolved aspects for this call.
+            :param extra: Additional error-message lines.
+
+            :returns: The command's stdout.
+            :raises: UefiCapsuleError
+        """
+        status, stdout, stderr = self._agent.run_cmd(command=command, aspects=aspects)
+        if status != 0:
+            err_msg_lines = [
+                "CapsuleDelivery: {}.".format(summary),
+                "TRANSPORT: ssh-host",
+                "COMMAND: {}".format(command if len(command) <= 200 else command[:200] + "..."),
+                "STATUS: {}".format(status),
+                "STDERR: {!r}".format(stderr),
+                "CAPSULE_GUID: {}".format(capsule.header.capsule_guid),
+            ]
+            if extra is not None:
+                err_msg_lines.extend(extra)
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiCapsuleError(err_msg) from None
+
+        rtnval = stdout
+        return rtnval
 
     def _deliver_redfish(self, capsule: Capsule,
                                aspects: UefiCmdAspects) -> None:
         """
-            POST the capsule bytes to the Redfish
-            ``UpdateService.SimpleUpdate`` multipart endpoint.  The
-            command is formatted as a verb-line string so the shared
-            ``UefiRedfishClient`` can dispatch it.
+            Push the capsule with the Redfish multipart HTTP push update
+            (DMTF DSP0266, UpdateService ``MultipartHttpPushUri``): the
+            URI is read from ``/redfish/v1/UpdateService`` and the capsule
+            is sent as the ``UpdateFile`` part through
+            :meth:`UefiAgent.redfish_upload` (``UefiRedfishTransport.upload``).
 
             :param capsule: The capsule to deliver.
             :param aspects: The resolved aspects for this call.
 
             :raises: UefiCapsuleError
         """
-        capsule_bytes = capsule.to_bytes()
-        encoded = _encode_base64(data=capsule_bytes)
-        multipart_path = "/redfish/v1/UpdateService/update-multipart"
-
-        command = "POST {path} sha256={sha};capsule_b64={enc}".format(
-            path=multipart_path,
-            sha=capsule.sha256,
-            enc=encoded,
-        )
-
-        status, stdout, stderr = self._agent.run_cmd(
-            command=command,
-            aspects=aspects,
-        )
-
-        if status != 0:
+        redfish_upload = getattr(self._agent, "redfish_upload", None)
+        if not callable(redfish_upload):
             err_msg_lines = [
-                "CapsuleDelivery: Redfish capsule POST returned a non-zero status.",
+                "CapsuleDelivery: the agent cannot perform a Redfish multipart upload.",
                 "TRANSPORT: redfish",
-                "PATH: {}".format(multipart_path),
-                "STATUS: {}".format(status),
-                "CAPSULE_GUID: {}".format(capsule.header.capsule_guid),
-                "CAPSULE_SIZE: {}".format(len(capsule_bytes)),
+                "HINT: use a UefiAgent with transport_kind='redfish' (UefiAgent.redfish_upload).",
             ]
             err_msg = os.linesep.join(err_msg_lines)
             raise UefiCapsuleError(err_msg) from None
 
+        status, stdout, _ = self._agent.run_cmd(command="GET {}".format(_REDFISH_UPDATE_SERVICE_PATH),
+                                                aspects=aspects)
+        push_uri: Any = None
+        if 200 <= status < 300:
+            try:
+                service = json.loads(stdout) if stdout else {}
+            except ValueError:
+                service = {}
+            if isinstance(service, dict):
+                push_uri = service.get("MultipartHttpPushUri")
+
+        if not isinstance(push_uri, str) or push_uri == "":
+            err_msg_lines = [
+                "CapsuleDelivery: Redfish multipart capsule delivery is not supported by this service.",
+                "TRANSPORT: redfish",
+                "PATH: {}".format(_REDFISH_UPDATE_SERVICE_PATH),
+                "STATUS: {}".format(status),
+                "DETAIL: the UpdateService does not advertise MultipartHttpPushUri.",
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiCapsuleError(err_msg) from None
+
+        capsule_bytes = capsule.to_bytes()
+        redfish_upload(path=push_uri, file_obj=io.BytesIO(capsule_bytes),
+                       update_parameters={}, aspects=aspects)
         return
 
 

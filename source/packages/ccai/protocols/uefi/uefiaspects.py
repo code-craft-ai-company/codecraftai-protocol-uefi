@@ -17,6 +17,8 @@ __credits__ = []
 import codecs
 import logging
 
+import re
+
 from enum import IntEnum
 from typing import Final, Optional, Sequence, Tuple, Type, Union
 
@@ -80,7 +82,11 @@ DEFAULT_MUST_CONNECT = False
 DEFAULT_ALLOWED_ERROR_CODES: Tuple[int, ...] = ()
 DEFAULT_ALLOWED_CONNECTION_EXCEPTIONS: Tuple[Type[BaseException], ...] = ()
 
-DEFAULT_PROMPT_PATTERN: bytes = rb"Shell>\s*$"
+# The prompt pattern is a regular expression matched against the tail of the
+# bytes received after a command.  It covers the plain "Shell> " prompt and
+# the "<mapping>:<path>> " prompts the shell shows once a file system is
+# selected (for example "FS0:\> " or "FS0:\EFI\BOOT\> ").
+DEFAULT_PROMPT_PATTERN: bytes = rb"(?:Shell|[A-Za-z0-9]+:[^>\r\n]*)>\s*$"
 DEFAULT_RESPONSE_ENCODING = "utf-8"
 
 VALID_TRANSPORT_KINDS: Tuple[str, ...] = (
@@ -543,9 +549,37 @@ def _validate_expected_status(value: object) -> Union[int, Tuple[int, ...]]:
     return result
 
 
+def compile_prompt_pattern(pattern: bytes) -> "re.Pattern[bytes]":
+    """
+        Compile a ``prompt_pattern`` (a regular expression given as
+        :class:`bytes`) into the :class:`re.Pattern` handed to the
+        transports' ``recv_until``.  The transports treat a plain
+        :class:`bytes` value as a literal, so shell clients always pass the
+        compiled form.
+
+        :param pattern: The regular expression source as :class:`bytes`.
+
+        :returns: The compiled pattern.
+        :raises: ConfigurationError
+    """
+    try:
+        rtnval = re.compile(bytes(pattern))
+    except re.error as rerr:
+        err_msg_lines = [
+            "'prompt_pattern' is not a valid regular expression.",
+            "GOT: value={!r}".format(pattern),
+            "ERROR: {}".format(rerr),
+        ]
+        err_msg = "\n".join(err_msg_lines)
+        raise ConfigurationError(err_msg) from rerr
+
+    return rtnval
+
+
 def _validate_prompt_pattern(value: object) -> bytes:
     """
-        Validate the ``prompt_pattern`` field; must be :class:`bytes`.
+        Validate the ``prompt_pattern`` field; must be :class:`bytes` holding
+        a valid regular expression.
 
         :param value: Candidate value.
 
@@ -561,6 +595,7 @@ def _validate_prompt_pattern(value: object) -> bytes:
         raise ConfigurationError(err_msg) from None
 
     result = bytes(value)
+    compile_prompt_pattern(pattern=result)
     return result
 
 
@@ -906,6 +941,46 @@ def _merge_aspects(base: UefiAspects, overlay: UefiAspects) -> UefiAspects:
 
     result = UefiAspects(**merged_kwargs)
     return result
+
+
+# ---------------------------------------------------------------------------
+# copy helper
+# ---------------------------------------------------------------------------
+
+def copy_cmd_aspects(aspects: UefiCmdAspects, **overrides: object) -> UefiCmdAspects:
+    """
+        Build a new frozen :class:`UefiCmdAspects` with every field taken
+        from ``aspects`` except the ones named in ``overrides``.  Aspects
+        are frozen, so this is how a caller derives a variant (for example
+        a shorter ``inactivity_timeout`` for one dispatch).
+
+        :param aspects: The source aspects.
+        :param overrides: Field values to replace, by field name.
+
+        :returns: The new aspects instance.
+        :raises: ConfigurationError
+    """
+    field_names = _BASE_FIELDS + _CMD_FIELDS
+
+    unknown = sorted(name for name in overrides if name not in field_names)
+    if len(unknown) > 0:
+        err_msg_lines = [
+            "copy_cmd_aspects: unknown aspects field(s).",
+            "GOT: {}".format(", ".join(unknown)),
+            "ALLOWED: {}".format(", ".join(field_names)),
+        ]
+        err_msg = "\n".join(err_msg_lines)
+        raise ConfigurationError(err_msg) from None
+
+    kwargs = {}
+    for name in field_names:
+        if name in overrides:
+            kwargs[name] = overrides[name]
+        else:
+            kwargs[name] = getattr(aspects, name, _CMD_DEFAULTS.get(name))
+
+    rtnval = UefiCmdAspects(**kwargs)
+    return rtnval
 
 
 # ---------------------------------------------------------------------------

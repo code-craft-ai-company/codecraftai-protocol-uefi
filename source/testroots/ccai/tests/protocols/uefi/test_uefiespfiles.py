@@ -20,6 +20,7 @@ from ccai import testbase
 
 import base64
 import os
+import shlex
 import tempfile
 
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -344,6 +345,40 @@ def test_directory_parses_ls_output() -> None:
     testbase.assert_equal(entries["grubx64.efi"].size, 512)
     return
 
+def test_directory_parses_edk2_rows_with_spaces_in_names() -> None:
+    """
+        MYT-582: EDK2 'ls' rows end with the full name; a name containing
+        spaces must not be cut to its last word.
+    """
+    def row(is_dir: bool, size: int, name: str) -> str:
+        rtnval = "{} {:>5} {:1} {:>11}  {}".format(
+            "10/20/2026  02:21", "<DIR>" if is_dir else "", " ", "{:,}".format(size), name)
+        return rtnval
+
+    listing = "\r\n".join([
+        "Directory of: FS0:\\EFI\\",
+        row(True, 0, "."),
+        row(True, 0, ".."),
+        row(True, 0, "BOOT"),
+        row(False, 1234567, "shellx64.efi"),
+        row(False, 42, "My Notes.txt"),
+        "          2 File(s)   1,234,609 bytes",
+        "          3 Dir(s)",
+    ])
+
+    def responder(command: str) -> Tuple[int, str, str]:
+        rtnval: Tuple[int, str, str] = (0, listing, "")
+        return rtnval
+
+    provider, _agent = _make_provider_test_shell_backend(responder=responder)
+    entries = provider.directory(path="/EFI")
+
+    testbase.assert_equal(sorted(entries), ["BOOT", "My Notes.txt", "shellx64.efi"])
+    testbase.assert_true(entries["BOOT"].is_directory)
+    testbase.assert_equal(entries["shellx64.efi"].size, 1234567)
+    testbase.assert_true(provider.file_exists(path="/EFI/My Notes.txt"))
+    return
+
 def test_directory_nonzero_status_raises() -> None:
 
     def responder(command: str) -> Tuple[int, str, str]:
@@ -417,8 +452,13 @@ def test_directory_exists_failed_listing_returns_false() -> None:
     testbase.assert_false(provider.directory_exists(path="/nope/missing"))
     return
 
-def test_file_push_small_file_roundtrip() -> None:
-    """Small file push issues the expected shell commands with chunk bytes."""
+def test_file_push_refuses_binary_transfer_over_the_shell() -> None:
+    """
+        MYT-154 (D20): the UEFI Shell has no byte-exact file write command
+        ('espwrite' does not exist), so the shell backend refuses the push
+        with a UefiError naming ssh-host / Redfish instead of deleting the
+        destination and reporting success.
+    """
     issued: List[str] = []
 
     def responder(command: str) -> Tuple[int, str, str]:
@@ -428,62 +468,19 @@ def test_file_push_small_file_roundtrip() -> None:
 
     provider, _agent = _make_provider_test_shell_backend(responder=responder)
 
-    payload = b"Hello ESP!"
     with tempfile.NamedTemporaryFile(delete=False) as tmp:
-        tmp.write(payload)
+        tmp.write(b"MZ" + b"\x00" * 62)
         tmp_path = tmp.name
     try:
-        provider.file_push(local=tmp_path, remote="/EFI/BOOT/hello.txt")
+        with testbase.raises(UefiError) as cm:
+            provider.file_push(local=tmp_path, remote="/EFI/BOOT/BOOTX64.EFI")
     finally:
         os.unlink(tmp_path)
 
-    # Expect: truncation + at least one append.
-    testbase.assert_true(any(cmd.startswith("rm ") for cmd in issued))
-    append_cmds = [cmd for cmd in issued if cmd.startswith("espwrite ")]
-    testbase.assert_equal(len(append_cmds), 1)
-
-    # Verify the payload matches when the base64 token is extracted.
-    append_command = append_cmds[0]
-    tokens = append_command.split()
-    encoded = tokens[-1]
-    decoded = base64.b64decode(encoded)
-    testbase.assert_equal(decoded, payload)
-    return
-
-def test_file_push_large_file_chunks() -> None:
-    """A > 16 MiB file is split into multiple chunks."""
-    issued: List[str] = []
-
-    def responder(command: str) -> Tuple[int, str, str]:
-        issued.append(command)
-        rtnval: Tuple[int, str, str] = (0, "", "")
-        return rtnval
-
-    chunk_size = 1024 * 1024  # 1 MiB chunks
-    provider, _agent = _make_provider_test_shell_backend(
-        responder=responder,
-        chunk_size=chunk_size,
-    )
-
-    total_size = 17 * 1024 * 1024  # 17 MiB
-    with tempfile.NamedTemporaryFile(delete=False) as tmp:
-        # Write non-trivial content rather than sparse zeros.
-        chunk_payload = (b"A" * 4096)
-        written = 0
-        while written < total_size:
-            to_write = min(len(chunk_payload), total_size - written)
-            tmp.write(chunk_payload[:to_write])
-            written = written + to_write
-        tmp_path = tmp.name
-
-    try:
-        provider.file_push(local=tmp_path, remote="/EFI/big.bin")
-    finally:
-        os.unlink(tmp_path)
-
-    append_cmds = [cmd for cmd in issued if cmd.startswith("espwrite ")]
-    # 17 MiB / 1 MiB = 17 chunks
-    testbase.assert_equal(len(append_cmds), 17)
+    testbase.assert_true("ssh-host" in str(cm.exception))
+    testbase.assert_true("Redfish" in str(cm.exception))
+    # Nothing was sent to the target: in particular the old 'rm' is gone.
+    testbase.assert_equal(issued, [])
     return
 
 def test_file_push_missing_local_raises() -> None:
@@ -492,25 +489,47 @@ def test_file_push_missing_local_raises() -> None:
         provider.file_push(local="/tmp/does-not-exist-xyz", remote="/EFI/x")
     return
 
-def test_file_pull_writes_payload() -> None:
-    """file_pull writes the UEFI Shell `type` output to the local path."""
-    payload = "The UEFI shell payload.\n"
+def test_file_pull_refuses_binary_transfer_over_the_shell() -> None:
+    """
+        MYT-154 (D20): ``type`` renders text and cannot reproduce a file's
+        bytes; the shell backend refuses the pull.
+    """
+    issued: List[str] = []
 
     def responder(command: str) -> Tuple[int, str, str]:
-        rtnval: Tuple[int, str, str] = (0, payload, "")
+        issued.append(command)
+        rtnval: Tuple[int, str, str] = (0, "The UEFI shell payload.\n", "")
         return rtnval
 
     provider, _agent = _make_provider_test_shell_backend(responder=responder)
 
-    local_handle = tempfile.NamedTemporaryFile(delete=False)
-    local_handle.close()
-    try:
-        provider.file_pull(remote="/EFI/BOOT/hello.txt", local=local_handle.name)
-        with open(local_handle.name, "rb") as stream:
-            observed = stream.read()
-        testbase.assert_equal(observed, payload.encode("utf-8"))
-    finally:
-        os.unlink(local_handle.name)
+    with testbase.raises(UefiError) as cm:
+        provider.file_pull(remote="/EFI/BOOT/hello.txt", local="/nonexistent/never-written")
+    testbase.assert_true("ssh-host" in str(cm.exception))
+    testbase.assert_equal(issued, [])
+    return
+
+def test_shell_file_delete_issues_rm_and_checks_status() -> None:
+    """
+        MYT-386: the provider exposes ``file_delete``; the shell backend
+        issues ``rm -q`` and reports a failed removal.
+    """
+    issued: List[str] = []
+
+    def responder(command: str) -> Tuple[int, str, str]:
+        issued.append(command)
+        if "missing" in command:
+            rtnval: Tuple[int, str, str] = (0x0E, "rm: File not found - 'FS0:\\EFI\\missing.efi'", "")
+            return rtnval
+        rtnval = (0, "", "")
+        return rtnval
+
+    provider, _agent = _make_provider_test_shell_backend(responder=responder)
+    provider.file_delete(path="/EFI/old.efi")
+    testbase.assert_equal(issued, ["rm -q FS0:\\EFI\\old.efi"])
+
+    with testbase.raises(UefiError):
+        provider.file_delete(path="/EFI/missing.efi")
     return
 
 def test_directory_tree_recurses() -> None:
@@ -627,18 +646,23 @@ def test_file_push_chunks_and_seeks() -> None:
     """file_push splits payload into ``chunk_size`` blocks with seek offsets."""
     issued: List[str] = []
 
+    chunk_size = 4096
+    payload = b"X" * (chunk_size * 3 + 10)
+
     def responder(command: str) -> Tuple[int, str, str]:
         issued.append(command)
-        rtnval: Tuple[int, str, str] = (0, "", "")
+        if command.startswith("wc -c "):
+            # MYT-389: the push now confirms the remote size.
+            rtnval: Tuple[int, str, str] = (0, "{}\n".format(len(payload)), "")
+            return rtnval
+        rtnval = (0, "", "")
         return rtnval
 
-    chunk_size = 4096
     provider, _agent = _make_provider_test_host_os_backend(
         responder=responder,
         chunk_size=chunk_size,
     )
 
-    payload = b"X" * (chunk_size * 3 + 10)
     with tempfile.NamedTemporaryFile(delete=False) as tmp:
         tmp.write(payload)
         tmp_path = tmp.name
@@ -708,6 +732,143 @@ def test_eacces_translation() -> None:
     provider, _agent = _make_provider_test_host_os_backend(responder=responder)
     with testbase.raises(UefiError):
         provider.directory(path="/EFI")
+    return
+
+
+def _host_temp_source(payload: bytes) -> str:
+    handle, path = tempfile.mkstemp(prefix="uefi-esp-test-")
+    with os.fdopen(handle, "wb") as stream:
+        stream.write(payload)
+    return path
+
+def test_host_directory_tree_quotes_directory_names() -> None:
+    """
+        MYT-222: a directory name read back from the ESP stays a single
+        shell word in the next command (no injection through names).
+    """
+    evil = "x'; touch /tmp/uefi-pwned; echo '"
+    listing_root = (
+        "total 4\n"
+        "drwxr-xr-x 2 root root 4096 2026-12-01 10:00 {}\n".format(evil)
+    )
+    issued: List[str] = []
+
+    def responder(command: str) -> Tuple[int, str, str]:
+        issued.append(command)
+        if command.startswith("ls ") and "uefi-pwned" not in command:
+            rtnval: Tuple[int, str, str] = (0, listing_root, "")
+            return rtnval
+        rtnval = (0, "total 0\n", "")
+        return rtnval
+
+    provider, _agent = _make_provider_test_host_os_backend(responder=responder)
+    provider.directory_tree(path="/EFI", depth=1)
+
+    child_commands = [c for c in issued if "uefi-pwned" in c]
+    testbase.assert_equal(len(child_commands), 1)
+    tokens = shlex.split(child_commands[0])
+    testbase.assert_equal(tokens[-1], "/boot/efi/EFI/" + evil)
+    return
+
+def test_host_commands_quote_paths_with_spaces_and_quotes() -> None:
+    """
+        MYT-222: every host command quotes its path as one shell word.
+    """
+    issued: List[str] = []
+
+    def responder(command: str) -> Tuple[int, str, str]:
+        issued.append(command)
+        rtnval: Tuple[int, str, str] = (0, "", "")
+        return rtnval
+
+    provider, _agent = _make_provider_test_host_os_backend(responder=responder)
+    odd = "/EFI/it's a dir/f.efi"
+    provider.file_exists(path=odd)
+    provider.directory_exists(path=odd)
+    provider.file_delete(path=odd)
+
+    for command in issued:
+        tokens = shlex.split(command)
+        testbase.assert_equal(tokens[-1], "/boot/efi/EFI/it's a dir/f.efi")
+    return
+
+def test_host_file_push_fails_when_chunk_write_fails() -> None:
+    """
+        MYT-389: a non-zero dd status ('No space left on device') fails
+        the push instead of being counted as sent.
+    """
+    def responder(command: str) -> Tuple[int, str, str]:
+        if " dd of=" in command:
+            rtnval: Tuple[int, str, str] = (
+                1, "", "dd: error writing '/boot/efi/EFI/x.efi': No space left on device")
+            return rtnval
+        rtnval = (0, "128\n", "")
+        return rtnval
+
+    provider, _agent = _make_provider_test_host_os_backend(responder=responder)
+    source = _host_temp_source(payload=b"\x01" * 128)
+    try:
+        with testbase.raises(UefiError) as cm:
+            provider.file_push(local=source, remote="/EFI/x.efi")
+    finally:
+        os.unlink(source)
+    testbase.assert_true("No space left" in str(cm.exception))
+    return
+
+def test_host_file_push_fails_when_remote_size_differs() -> None:
+    """
+        MYT-389: the push confirms the remote byte count; a short file
+        (for example a failed base64 decode in the pipeline) is reported.
+    """
+    def responder(command: str) -> Tuple[int, str, str]:
+        if command.startswith("wc -c "):
+            rtnval: Tuple[int, str, str] = (0, "64\n", "")
+            return rtnval
+        rtnval = (0, "", "")
+        return rtnval
+
+    provider, _agent = _make_provider_test_host_os_backend(responder=responder)
+    source = _host_temp_source(payload=b"\x01" * 128)
+    try:
+        with testbase.raises(UefiError) as cm:
+            provider.file_push(local=source, remote="/EFI/x.efi")
+    finally:
+        os.unlink(source)
+    testbase.assert_true("byte-count mismatch" in str(cm.exception))
+    return
+
+def test_host_file_push_fails_when_truncate_fails() -> None:
+    """
+        MYT-389: the truncate step's status is checked.
+    """
+    def responder(command: str) -> Tuple[int, str, str]:
+        if command.startswith(": > "):
+            rtnval: Tuple[int, str, str] = (1, "", "sh: 1: cannot create: Read-only file system")
+            return rtnval
+        rtnval = (0, "", "")
+        return rtnval
+
+    provider, _agent = _make_provider_test_host_os_backend(responder=responder)
+    source = _host_temp_source(payload=b"\x01" * 16)
+    try:
+        with testbase.raises(UefiError):
+            provider.file_push(local=source, remote="/EFI/x.efi")
+    finally:
+        os.unlink(source)
+    return
+
+def test_host_file_delete_reports_failure() -> None:
+    """
+        MYT-386: ``file_delete`` on ssh-host runs ``rm -f --`` and checks
+        the exit status.
+    """
+    def responder(command: str) -> Tuple[int, str, str]:
+        rtnval: Tuple[int, str, str] = (1, "", "rm: cannot remove: Read-only file system")
+        return rtnval
+
+    provider, _agent = _make_provider_test_host_os_backend(responder=responder)
+    with testbase.raises(UefiError):
+        provider.file_delete(path="/EFI/x.efi")
     return
 
 

@@ -665,7 +665,9 @@ def efi_time_to_datetime(b: bytes) -> datetime.datetime:
             err_msg = os.linesep.join(err_msg_lines)
             raise ConfigurationError(err_msg) from None
 
-        offset = datetime.timedelta(minutes=timezone_minutes)
+        # UEFI 2.10 sec. 8.3.1: Localtime = UTC - TimeZone, so the UTC
+        # offset of the local time is -TimeZone minutes.
+        offset = datetime.timedelta(minutes=-timezone_minutes)
         resolved_tzinfo = datetime.timezone(offset)
 
     try:
@@ -730,7 +732,9 @@ def datetime_to_efi_time(dt: datetime.datetime) -> bytes:
         err_msg = os.linesep.join(err_msg_lines)
         raise ConfigurationError(err_msg) from None
 
-    timezone_minutes = offset_total_seconds // 60
+    # UEFI 2.10 sec. 8.3.1: Localtime = UTC - TimeZone, i.e. TimeZone is
+    # the negated UTC offset (UTC+01:00 encodes as -60).
+    timezone_minutes = -(offset_total_seconds // 60)
 
     if timezone_minutes < -1440 or timezone_minutes > 1440:
         err_msg_lines = [

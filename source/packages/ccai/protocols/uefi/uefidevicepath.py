@@ -1090,13 +1090,17 @@ def _format_cdrom(node: DevicePathNode) -> str:
 
 def _format_file_path(node: DevicePathNode) -> str:
     """
-        Format a (type=4, subtype=4) File-Path node as ``File(<path>)``
-        per UEFI section 10.6 Table 10.67.  The payload is a null-
+        Format a (type=4, subtype=4) File-Path node.  UEFI 2.10 sec.
+        10.6.1.6 (and EDK2 DevPathToTextFilePath) render it as the bare
+        path, e.g. ``\\EFI\\BOOT\\BOOTX64.EFI``.  A path the text parser
+        could not read back as a bare path (one containing ``/`` or
+        parentheses, or neither ``\\`` nor ``.``) keeps the ``File(...)``
+        form, which the parser also accepts.  The payload is a null-
         terminated UCS-2 buffer; the null terminator is stripped.
 
         :param node: The File-Path node.
 
-        :returns: The ``File(...)`` text form.
+        :returns: The text form.
     """
     if (len(node.data) % 2) != 0:
         err_msg_lines = [
@@ -1111,7 +1115,14 @@ def _format_file_path(node: DevicePathNode) -> str:
     while len(decoded) > 0 and decoded[-1] == "\x00":
         decoded = decoded[:-1]
 
-    rtnval = "File({})".format(decoded)
+    is_bare_readable = (
+        decoded != "" and "/" not in decoded and "(" not in decoded and ")" not in decoded
+        and ("\\" in decoded or "." in decoded) and decoded.strip("\\") != ""
+    )
+    if is_bare_readable:
+        rtnval = decoded
+    else:
+        rtnval = "File({})".format(decoded)
     return rtnval
 
 
@@ -1912,11 +1923,22 @@ class _DevicePathTextParser:
             rtnval = DevicePath(nodes=tuple(nodes))
             return rtnval
 
-        # Leading separator is permitted per section 10.6.1.5.
-        self._skip_separators()
-
         while self._cursor < self._length:
-            node = self._parse_node()
+            while self._cursor < self._length and self._text[self._cursor] == "/":
+                self._cursor = self._cursor + 1
+            if self._cursor >= self._length:
+                break
+
+            if self._at_bare_file_path():
+                # UEFI 2.10 sec. 10.6.1.6: the text form of a Media File
+                # Path node is the bare path (EDK2 DevPathToTextFilePath).
+                node = self._parse_bare_file_path()
+            else:
+                # A leading separator is permitted per section 10.6.1.5.
+                self._skip_separators()
+                if self._cursor >= self._length:
+                    break
+                node = self._parse_node()
             nodes.append(node)
             if self._cursor >= self._length:
                 break
@@ -1929,9 +1951,49 @@ class _DevicePathTextParser:
                 err_msg = os.linesep.join(err_msg_lines)
                 raise UefiProtocolError(err_msg) from None
 
-            self._skip_separators()
-
         rtnval = DevicePath(nodes=tuple(nodes))
+        return rtnval
+
+    def _segment_end(self) -> int:
+        """
+            Offset of the next ``'/'`` at or after the cursor (or the end
+            of the text).
+
+            :returns: The end offset of the current segment.
+        """
+        end = self._text.find("/", self._cursor)
+        rtnval = self._length if end < 0 else end
+        return rtnval
+
+    def _at_bare_file_path(self) -> bool:
+        """
+            Return whether the segment at the cursor is a bare file path:
+            text without parentheses that names a path (it contains
+            ``'\\'`` or ``'.'``) and is not only separators.  A malformed
+            node such as ``Pci 0x1F,0x2)`` or a bare option name is left
+            to :meth:`_parse_node`, which reports it.
+
+            :returns: True for a bare file-path segment.
+        """
+        segment = self._text[self._cursor:self._segment_end()]
+        rtnval = (
+            "(" not in segment and ")" not in segment
+            and ("\\" in segment or "." in segment)
+            and segment.strip("\\") != ""
+        )
+        return rtnval
+
+    def _parse_bare_file_path(self) -> DevicePathNode:
+        """
+            Consume a bare file-path segment (``'\\'`` kept) as a File-Path
+            node.
+
+            :returns: The File-Path :class:`DevicePathNode`.
+        """
+        end = self._segment_end()
+        path_text = self._text[self._cursor:end]
+        self._cursor = end
+        rtnval = _parse_file(args=[path_text])
         return rtnval
 
     def _at_separator(self) -> bool:
