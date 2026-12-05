@@ -25,9 +25,11 @@ __credits__ = []
 from ccai import testbase
 
 import datetime
+import struct
 import uuid
 
 from typing import Any, Callable, List, Optional, Tuple
+from unittest.mock import patch
 
 from ccai.errors.exceptions import ConfigurationError, SkipError
 
@@ -40,6 +42,7 @@ from ccai.protocols.uefi.uefiexceptions import (
 )
 from ccai.protocols.uefi.uefivariables import (
     EFI_CERT_TYPE_PKCS7_GUID,
+    EFI_DEVICE_ERROR,
     EFI_NOT_FOUND,
     EFI_UNSUPPORTED,
     UefiVariable,
@@ -210,10 +213,29 @@ def test_dmpstore_single_record_is_parsed() -> None:
     testbase.assert_equal(record.data, _TEST_DATA)
     return
 
-def test_dmpstore_empty_output_raises_not_found() -> None:
+def test_dmpstore_empty_output_raises_device_error() -> None:
+    """
+        MYT-395 / D32: EDK2 ShellPkg dmpstore reports a missing variable as
+        "No matching variables found" with SHELL_NOT_FOUND; empty output
+        with a success status is not evidence of absence and maps to
+        EFI_DEVICE_ERROR (UEFI 2.10 Appendix D), not EFI_NOT_FOUND.
+    """
     responder = lambda command, aspects: (0, "", "")
     agent = _FakeUefiAgent(transport_kind="serial", responder=responder)
     store = VariableStore(agent=agent)
+
+    with testbase.raises(UefiVariableError) as ctx:
+        store.get_variable(name=_TEST_NAME, vendor_guid=_TEST_GUID)
+    testbase.assert_equal(ctx.exception.efi_status, EFI_DEVICE_ERROR)
+    return
+
+def test_dmpstore_no_matching_variables_text_raises_not_found() -> None:
+    """
+        MYT-395 / D32: the EDK2 "No matching variables found" message is
+        the shell's not-found signal, whatever status the probe returned.
+    """
+    responder = lambda command, aspects: (0, "dmpstore: No matching variables found.", "")
+    store = VariableStore(agent=_FakeUefiAgent(transport_kind="serial", responder=responder))
 
     with testbase.raises(UefiVariableError) as ctx:
         store.get_variable(name=_TEST_NAME, vendor_guid=_TEST_GUID)
@@ -652,6 +674,13 @@ def _require_cryptography() -> None:
     Structural tests for :func:`build_auth2_descriptor`.
 """
 
+_AUTH2_NAME = "db"
+_AUTH2_GUID = uuid.UUID("d719b2cb-3d3a-4596-a3bc-dad00e67656f")
+_AUTH2_ATTRS = (UefiVariableAttributes.NON_VOLATILE
+                | UefiVariableAttributes.BOOTSERVICE_ACCESS
+                | UefiVariableAttributes.RUNTIME_ACCESS
+                | UefiVariableAttributes.TIME_BASED_AUTHENTICATED_WRITE_ACCESS)
+
 def test_descriptor_structure_is_well_formed() -> None:
     _require_cryptography()
     private_key, certificate = _build_test_keypair()
@@ -663,6 +692,7 @@ def test_descriptor_structure_is_well_formed() -> None:
     descriptor = build_auth2_descriptor(
         data=payload, time=time,
         signer_key=private_key, signer_cert=certificate,
+        name=_AUTH2_NAME, vendor_guid=_AUTH2_GUID, attributes=_AUTH2_ATTRS,
     )
 
     # EFI_TIME is exactly 16 bytes and sits at offset 0.
@@ -706,7 +736,98 @@ def test_naive_datetime_is_rejected() -> None:
         build_auth2_descriptor(
             data=b"", time=naive,
             signer_key=private_key, signer_cert=certificate,
+            name=_AUTH2_NAME, vendor_guid=_AUTH2_GUID, attributes=_AUTH2_ATTRS,
         )
+    return
+
+def test_auth2_old_form_without_name_guid_attributes_raises() -> None:
+    """
+        MYT-155 (D20): the old ``(data, time, signer_key, signer_cert)``
+        form cannot produce a descriptor firmware accepts; it raises a
+        ConfigurationError naming the missing keyword arguments.
+    """
+    _require_cryptography()
+    private_key, certificate = _build_test_keypair()
+    time = datetime.datetime(2026, 1, 1, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    with testbase.raises(ConfigurationError) as cm:
+        build_auth2_descriptor(b"payload", time, private_key, certificate)
+    message = str(cm.exception)
+    testbase.assert_true("name" in message)
+    testbase.assert_true("vendor_guid" in message)
+    testbase.assert_true("attributes" in message)
+    return
+
+class _CapturingVariableBackend:
+    """
+        Backend stand-in that records the wire variable handed to it.
+    """
+    name = "capture"
+
+    def __init__(self) -> None:
+        self.written: List[UefiVariable] = []
+        return
+
+    def set_variable(self, variable: UefiVariable, aspects: Any) -> None:
+        self.written.append(variable)
+        return
+
+def _signed_set_variable(signing_time: datetime.datetime) -> Tuple[UefiVariable, List[bytes], bytes]:
+    """
+        Run an authenticated ``set_variable`` and capture the bytes handed
+        to the PKCS#7 builder plus the wire payload.
+    """
+    from cryptography.hazmat.primitives.serialization import pkcs7
+
+    signed_inputs: List[bytes] = []
+    original_set_data = pkcs7.PKCS7SignatureBuilder.set_data
+
+    def recording_set_data(builder: Any, data: bytes) -> Any:
+        signed_inputs.append(bytes(data))
+        rtnval = original_set_data(builder, data)
+        return rtnval
+
+    store = VariableStore(agent=_FakeUefiAgent(transport_kind="ssh-host"))
+    backend = _CapturingVariableBackend()
+    store._backend = backend
+    variable = UefiVariable(name=_AUTH2_NAME, vendor_guid=_AUTH2_GUID,
+                            attributes=_AUTH2_ATTRS, data=b"\xAA" * 32)
+    private_key, certificate = _build_test_keypair()
+    with patch.object(pkcs7.PKCS7SignatureBuilder, "set_data", recording_set_data):
+        store.set_variable(variable=variable, signer_key=private_key, signer_cert=certificate,
+                           signing_time=signing_time)
+    rtnval = (variable, signed_inputs, backend.written[0].data)
+    return rtnval
+
+def test_auth2_signature_covers_name_guid_attributes_time_data() -> None:
+    """
+        MYT-155: UEFI 2.10 sec. 8.2.6 signs VariableName (no NUL) ||
+        VendorGuid || Attributes || TimeStamp || Data.
+    """
+    _require_cryptography()
+    signing_time = datetime.datetime(2026, 12, 4, 10, 0, 0, tzinfo=datetime.timezone.utc)
+    variable, signed_inputs, wire = _signed_set_variable(signing_time=signing_time)
+    timestamp = wire[:16]
+    expected = (variable.name.encode("utf-16-le")
+                + variable.vendor_guid.bytes_le
+                + struct.pack("<I", int(variable.attributes))
+                + timestamp
+                + variable.data)
+    testbase.assert_equal(signed_inputs, [expected])
+    return
+
+def test_auth2_timestamp_is_utc_with_zeroed_fields() -> None:
+    """
+        MYT-587: sec. 8.2.3 requires Pad1, Nanosecond, TimeZone, Daylight
+        and Pad2 to be zero; the timestamp is the UTC instant.
+    """
+    _require_cryptography()
+    cet = datetime.timezone(datetime.timedelta(hours=1))
+    signing_time = datetime.datetime(2026, 12, 4, 10, 0, 0, 123456, tzinfo=cet)
+    _, _, wire = _signed_set_variable(signing_time=signing_time)
+    year, month, day, hour, minute, second = struct.unpack_from("<HBBBBB", wire, 0)
+    testbase.assert_equal((year, month, day, hour, minute, second), (2026, 12, 4, 9, 0, 0))
+    pad1, nanosecond, timezone_field, daylight, pad2 = struct.unpack_from("<BIhBB", wire, 7)
+    testbase.assert_equal((pad1, nanosecond, timezone_field, daylight, pad2), (0, 0, 0, 0, 0))
     return
 
 
@@ -835,4 +956,174 @@ def test_enhanced_cannot_combine_with_legacy_auth() -> None:
     )
     with testbase.raises(ConfigurationError):
         store.set_variable(variable=variable)
+    return
+
+
+# ---------------------------------------------------------------------------
+# EDK2 dmpstore format (MYT-156)
+# ---------------------------------------------------------------------------
+
+def _edk2_dump_hex(data: bytes, indent: int = 2) -> str:
+    """
+        Python port of EDK2 ShellPkg ``DumpHex``: ``"%*a%08X: %-48a *%a*"``
+        with ``-`` after the eighth byte of each row.
+    """
+    lines = []
+    for offset in range(0, len(data), 16):
+        row = data[offset:offset + 16]
+        val = "".join("{:02X}{}".format(b, "-" if i == 7 else " ") for i, b in enumerate(row))
+        asc = "".join(chr(b) if 0x20 <= b < 0x7F else "." for b in row)
+        lines.append("{}{:08X}: {:<48} *{}*".format(" " * indent, offset, val, asc))
+    rtnval = "\r\n".join(lines)
+    return rtnval
+
+def test_parse_dmpstore_reads_edk2_rows_with_dash_separator() -> None:
+    """
+        MYT-156: rows of 8+ bytes carry '-' after byte 8; they used to be
+        dropped, returning an empty / truncated variable.
+    """
+    data = bytes(range(40))
+    output = ("Variable NV+RT+BS '8BE4DF61-93CA-11D2-AA0D-00E098032B8C:Boot0000' DataSize = 0x28\r\n"
+              + _edk2_dump_hex(data) + "\r\n")
+    parsed = _parse_dmpstore_output(output)
+    testbase.assert_equal(len(parsed), 1)
+    testbase.assert_equal(parsed[0].name, "Boot0000")
+    testbase.assert_equal(parsed[0].data, data)
+    return
+
+def test_parse_dmpstore_accepts_guid_name_and_ansi_escapes() -> None:
+    """
+        MYT-156: STR_DMPSTORE_HEADER_LINE2 prints a GUID name; %H/%N
+        highlights reach a serial console as VT100 escapes.
+    """
+    output = ("Variable \x1b[1mNV+RT+BS\x1b[0m '\x1b[1mEFIGlobalVariable\x1b[0m:Timeout' DataSize = 0x02\r\n"
+              + _edk2_dump_hex(b"\x05\x00") + "\r\n")
+    parsed = _parse_dmpstore_output(output)
+    testbase.assert_equal(len(parsed), 1)
+    testbase.assert_equal(parsed[0].vendor_guid, _TEST_GUID)
+    testbase.assert_equal(parsed[0].data, b"\x05\x00")
+    return
+
+def test_parse_dmpstore_unknown_guid_name_uses_requested_guid() -> None:
+    """
+        MYT-156: a GUID name this package does not know resolves to the
+        GUID the caller passed with ``-guid``; without one it raises.
+    """
+    vendor = uuid.UUID("12345678-1234-1234-1234-123456789abc")
+    output = ("Variable NV+BS 'VendorThing:Cfg' DataSize = 0x01\r\n"
+              + _edk2_dump_hex(b"\x01") + "\r\n")
+    parsed = _parse_dmpstore_output(output, default_guid=vendor)
+    testbase.assert_equal(parsed[0].vendor_guid, vendor)
+
+    with testbase.raises(UefiVariableError):
+        _parse_dmpstore_output(output)
+    return
+
+def test_parse_dmpstore_short_data_raises() -> None:
+    """
+        MYT-156: fewer collected bytes than DataSize is an error.
+    """
+    output = ("Variable NV+RT+BS '8BE4DF61-93CA-11D2-AA0D-00E098032B8C:BootOrder' DataSize = 0x10\r\n"
+              + _edk2_dump_hex(b"\x01\x00\x02\x00") + "\r\n")
+    with testbase.raises(UefiVariableError):
+        _parse_dmpstore_output(output)
+    return
+
+
+# ---------------------------------------------------------------------------
+# MYT-223 / MYT-395: host-OS quoting and not-found classification
+# ---------------------------------------------------------------------------
+
+def test_host_backend_quotes_efivarfs_path() -> None:
+    """
+        MYT-223: the efivarfs path reaches the host shell as one word.
+    """
+    import shlex as _shlex
+    issued: List[str] = []
+
+    def responder(command: str, aspects: Optional[UefiCmdAspects]) -> Tuple[int, str, str]:
+        issued.append(command)
+        rtnval = (0, "07000000" + "00" * 4, "")
+        return rtnval
+
+    name = "Boot0000 ; touch uefi-pwned ; echo '$(id)'"
+    store = VariableStore(agent=_FakeUefiAgent(transport_kind="ssh-host", responder=responder))
+    store.get_variable(name=name, vendor_guid=_TEST_GUID)
+
+    tokens = _shlex.split(issued[0])
+    testbase.assert_equal(tokens, ["xxd", "-p", "-c0",
+                                   "/sys/firmware/efi/efivars/{}-{}".format(name, _TEST_GUID)])
+    return
+
+def test_host_backend_set_variable_quotes_efivarfs_path() -> None:
+    """
+        MYT-223: the write command quotes the path in every position.
+    """
+    issued: List[str] = []
+
+    def responder(command: str, aspects: Optional[UefiCmdAspects]) -> Tuple[int, str, str]:
+        issued.append(command)
+        rtnval = (0, "", "")
+        return rtnval
+
+    store = VariableStore(agent=_FakeUefiAgent(transport_kind="ssh-host", responder=responder))
+    variable = UefiVariable(name="My Var", vendor_guid=_TEST_GUID,
+                            attributes=UefiVariableAttributes.NON_VOLATILE
+                            | UefiVariableAttributes.BOOTSERVICE_ACCESS,
+                            data=b"\x01")
+    store.set_variable(variable=variable)
+    quoted = "'/sys/firmware/efi/efivars/My Var-{}'".format(_TEST_GUID)
+    testbase.assert_equal(issued[0].count(quoted), 3)
+    return
+
+def test_host_backend_rejects_name_with_slash() -> None:
+    """
+        MYT-223: a name with '/' cannot be an efivarfs file name.
+    """
+    store = VariableStore(agent=_FakeUefiAgent(transport_kind="ssh-host"))
+    with testbase.raises(UefiVariableError):
+        store.get_variable(name="../../etc/passwd", vendor_guid=_TEST_GUID)
+    return
+
+def test_host_backend_tool_failure_is_not_reported_as_not_found() -> None:
+    """
+        MYT-395: 'xxd: command not found'-style failures must not read as
+        "variable absent"; only 'No such file or directory' does.
+    """
+    def failing(command: str, aspects: Optional[UefiCmdAspects]) -> Tuple[int, str, str]:
+        rtnval = (126, "", "bash: line 1: /usr/bin/xxd: Permission denied")
+        return rtnval
+
+    store = VariableStore(agent=_FakeUefiAgent(transport_kind="ssh-host", responder=failing))
+    with testbase.raises(UefiVariableError) as ctx:
+        store.get_variable(name=_TEST_NAME, vendor_guid=_TEST_GUID)
+    testbase.assert_equal(ctx.exception.efi_status, EFI_DEVICE_ERROR)
+
+    def missing(command: str, aspects: Optional[UefiCmdAspects]) -> Tuple[int, str, str]:
+        rtnval = (2, "", "xxd: /sys/firmware/efi/efivars/X: No such file or directory")
+        return rtnval
+
+    store = VariableStore(agent=_FakeUefiAgent(transport_kind="ssh-host", responder=missing))
+    with testbase.raises(UefiVariableError) as ctx:
+        store.get_variable(name=_TEST_NAME, vendor_guid=_TEST_GUID)
+    testbase.assert_equal(ctx.exception.efi_status, EFI_NOT_FOUND)
+    return
+
+def test_shell_backend_probe_failure_is_not_reported_as_not_found() -> None:
+    """
+        MYT-395: an unparseable status probe (-1) is a device error; the
+        shell's SHELL_NOT_FOUND (0x0E) is not-found.
+    """
+    store = VariableStore(agent=_FakeUefiAgent(transport_kind="serial",
+                                               responder=lambda command, aspects: (-1, "", "")))
+    with testbase.raises(UefiVariableError) as ctx:
+        store.get_variable(name=_TEST_NAME, vendor_guid=_TEST_GUID)
+    testbase.assert_equal(ctx.exception.efi_status, EFI_DEVICE_ERROR)
+
+    store = VariableStore(agent=_FakeUefiAgent(
+        transport_kind="serial",
+        responder=lambda command, aspects: (0x0E, "dmpstore: No matching variables found.", "")))
+    with testbase.raises(UefiVariableError) as ctx:
+        store.get_variable(name=_TEST_NAME, vendor_guid=_TEST_GUID)
+    testbase.assert_equal(ctx.exception.efi_status, EFI_NOT_FOUND)
     return

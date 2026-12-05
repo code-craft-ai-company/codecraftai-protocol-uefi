@@ -477,16 +477,49 @@ def test_user_mode_is_default() -> None:
     return
 
 def test_missing_variable_raises() -> None:
-    # Seed only three of the four mode variables.
+    """
+        A missing required mode variable (``SetupMode``) raises.  MYT-581
+        (D20): ``AuditMode`` / ``DeployedMode`` are optional, so this test
+        now removes ``SetupMode`` instead of ``DeployedMode``.
+    """
     seed = _seed_mode_variables(
         secure_boot=1, setup_mode=0, audit_mode=0, deployed_mode=0,
     )
-    del seed[("DeployedMode", EFI_GLOBAL_VARIABLE_GUID)]
+    del seed[("SetupMode", EFI_GLOBAL_VARIABLE_GUID)]
     store = _FakeVariableStore(initial=seed)
     manager = SecureBootManager(variable_store=store, aspects=DEFAULT_CMD_ASPECTS)
 
     with testbase.raises(UefiSecureBootError):
         manager.read_state()
+    return
+
+def test_absent_audit_and_deployed_mode_read_as_none() -> None:
+    """
+        MYT-581 (D20): EDK2/OVMF firmware never creates AuditMode or
+        DeployedMode; read_state reports them as None and derives the mode
+        from SetupMode instead of failing.
+    """
+    seed = _seed_mode_variables(
+        secure_boot=1, setup_mode=0, audit_mode=0, deployed_mode=0,
+    )
+    del seed[("AuditMode", EFI_GLOBAL_VARIABLE_GUID)]
+    del seed[("DeployedMode", EFI_GLOBAL_VARIABLE_GUID)]
+    store = _FakeVariableStore(initial=seed)
+    manager = SecureBootManager(variable_store=store, aspects=DEFAULT_CMD_ASPECTS)
+
+    state = manager.read_state()
+    testbase.assert_true(state.audit_mode is None)
+    testbase.assert_true(state.deployed_mode is None)
+    testbase.assert_equal(state.mode, SecureBootMode.USER)
+
+    seed = _seed_mode_variables(
+        secure_boot=0, setup_mode=1, audit_mode=0, deployed_mode=0,
+    )
+    del seed[("AuditMode", EFI_GLOBAL_VARIABLE_GUID)]
+    del seed[("DeployedMode", EFI_GLOBAL_VARIABLE_GUID)]
+    manager = SecureBootManager(variable_store=_FakeVariableStore(initial=seed),
+                                aspects=DEFAULT_CMD_ASPECTS)
+    testbase.assert_equal(manager.read_state().mode, SecureBootMode.SETUP)
     return
 
 

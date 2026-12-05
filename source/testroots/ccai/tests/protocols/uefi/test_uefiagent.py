@@ -102,15 +102,17 @@ class _StubUefiBase:
         self._verify_calls: int = 0
         return
 
-    def _run(self, client: Any, command: str,
+    def _run(self, runner: Any, command: str,
                    exp_status: Union[int, Sequence[int]],
                    user: Optional[str],
                    aspects: UefiCmdAspects) -> Tuple[int, str, str]:
         """
             Record a ``_run`` invocation and return the primed result
-            (or raise the primed exception).
+            (or raise the primed exception).  The parameter names match
+            the real :meth:`UefiBase._run` so a keyword mismatch in the
+            agent fails here too.
 
-            :param client: Runner passed by the agent.
+            :param runner: Runner (client) passed by the agent.
             :param command: Command dispatched.
             :param exp_status: Expected status.
             :param user: Optional role name.
@@ -120,7 +122,7 @@ class _StubUefiBase:
             :raises: The primed exception, if any.
         """
         self._run_calls.append({
-            "client": client,
+            "client": runner,
             "command": command,
             "exp_status": exp_status,
             "user": user,

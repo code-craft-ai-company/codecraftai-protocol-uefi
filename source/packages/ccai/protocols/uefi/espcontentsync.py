@@ -377,6 +377,8 @@ class EspContentSync:
                 remote_root=remote_root,
                 local_set=set(local_relatives),
                 aspects=effective_aspects,
+                include=validated_include,
+                exclude=validated_exclude,
             )
 
         rtnval = SyncStats(
@@ -559,18 +561,31 @@ class EspContentSync:
 
     def _delete_orphans(self, remote_root: str,
                               local_set: Set[str],
-                              aspects: UefiCmdAspects) -> int:
+                              aspects: UefiCmdAspects,
+                              include: Optional[List[str]] = None,
+                              exclude: Optional[List[str]] = None) -> int:
         """
             Walk the remote tree under ``remote_root`` and delete every
             file whose POSIX-relative path is not in ``local_set``.
+
+            Follows rsync semantics: a remote file outside the sync scope
+            (not matching any ``include`` glob when includes are given, or
+            matching an ``exclude`` glob) is protected and left alone.  The
+            ESP is FAT, whose names are case-insensitive, so the comparison
+            with ``local_set`` ignores case.
 
             :param remote_root: The remote root.
             :param local_set: The set of relative paths present locally
                               (after include/exclude filtering).
             :param aspects: Effective aspects.
+            :param include: The include globs that scoped the sync.
+            :param exclude: The exclude globs that scoped the sync.
 
             :returns: The number of files deleted.
         """
+        include_patterns: List[str] = include if include is not None else []
+        exclude_patterns: List[str] = exclude if exclude is not None else []
+
         tree = self._esp.directory_tree(
             path=remote_root,
             depth=100,
@@ -584,11 +599,23 @@ class EspContentSync:
             accumulator=remote_relatives,
         )
 
+        local_folded: Set[str] = set()
+        for local_rel in local_set:
+            local_folded.add(local_rel.casefold())
+
         deleted_count = 0
         for rel_posix in remote_relatives:
             normalized = _normalize_relative_posix(rel_path=rel_posix)
-            if normalized in local_set:
+            if normalized.casefold() in local_folded:
                 continue
+
+            if len(include_patterns) > 0:
+                if not _matches_any(rel_posix=normalized, patterns=include_patterns):
+                    continue
+
+            if len(exclude_patterns) > 0:
+                if _matches_any(rel_posix=normalized, patterns=exclude_patterns):
+                    continue
 
             orphan_remote = _join_remote(
                 remote_root=remote_root, rel_posix=normalized,
@@ -604,12 +631,8 @@ class EspContentSync:
     def _delete_remote_file(self, remote_path: str,
                                   aspects: UefiCmdAspects) -> None:
         """
-            Delete ``remote_path`` on the ESP.  The method reaches through
-            the provider's ``file_delete`` when available and falls back to
-            the agent's ``run_cmd`` via a ``rm`` / ``del`` command when the
-            provider does not expose ``file_delete``.  In practice the
-            unit tests supply a fake provider with a ``file_delete`` method
-            so this fallback is exercised only against real deployments.
+            Delete ``remote_path`` on the ESP through the provider's
+            ``file_delete``.
 
             :param remote_path: The remote path to delete.
             :param aspects: Effective aspects.

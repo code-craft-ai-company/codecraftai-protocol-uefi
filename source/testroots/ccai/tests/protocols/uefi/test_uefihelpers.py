@@ -526,3 +526,31 @@ def test_bool_levels_rejected() -> None:
     with testbase.raises(ConfigurationError):
         indent_lines(text="a", levels=True)
     return
+
+
+# ---------------------------------------------------------------------------
+# MYT-578: EFI_TIME.TimeZone sign (Localtime = UTC - TimeZone)
+# ---------------------------------------------------------------------------
+
+def test_efi_time_timezone_sign_encode() -> None:
+    """
+        MYT-578: UEFI 2.10 sec. 8.3.1 defines Localtime = UTC - TimeZone;
+        UTC+01:00 encodes as TimeZone -60.
+    """
+    import struct as _struct
+
+    original = datetime.datetime(2026, 1, 1, 10, 0, 0, tzinfo=_build_tz(minutes=60))
+    encoded = datetime_to_efi_time(dt=original)
+    testbase.assert_equal(_struct.unpack_from("<h", encoded, 12)[0], -60)
+    return
+
+def test_efi_time_timezone_sign_decode() -> None:
+    """
+        MYT-578: TimeZone -60 at 10:00 local is 09:00 UTC.
+    """
+    import struct as _struct
+
+    raw = _struct.pack("<HBBBBBBIhBB", 2026, 1, 1, 10, 0, 0, 0, 0, -60, 0, 0)
+    decoded = efi_time_to_datetime(b=raw)
+    testbase.assert_equal(decoded.astimezone(datetime.timezone.utc).hour, 9)
+    return

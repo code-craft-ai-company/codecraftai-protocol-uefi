@@ -844,3 +844,85 @@ def test_pcr_event_digest_for_lookup() -> None:
     testbase.assert_equal(event.digest_for(algorithm=TpmAlgorithmId.SHA1), sha1_value)
     testbase.assert_true(event.digest_for(algorithm=TpmAlgorithmId.SHA512) is None)
     return
+
+
+# ---------------------------------------------------------------------------
+# MYT-391: EV_NO_ACTION is not extended; StartupLocality seeds PCR 0
+# ---------------------------------------------------------------------------
+
+def test_replay_skips_no_action_and_honours_startup_locality() -> None:
+    """
+        MYT-391: TCG PC Client PFP sec. 10.4.1 / 10.4.5.3 - EV_NO_ACTION
+        events are not extended and StartupLocality 3 seeds PCR 0 with
+        0x00..03.
+    """
+    crtm_digest = hashlib.sha256(b"crtm-version").digest()
+    spec_payload = _build_spec_id_event_payload(
+        algorithms=[(int(TpmAlgorithmId.SHA256), SHA256_SIZE)],
+    )
+    locality_event = _build_pcr_event2(
+        pcr_index=0,
+        event_type=int(EventType.EV_NO_ACTION),
+        digests=[(int(TpmAlgorithmId.SHA256), b"\x00" * SHA256_SIZE)],
+        event_data=b"StartupLocality\x00" + b"\x03",
+    )
+    crtm_event = _build_pcr_event2(
+        pcr_index=0,
+        event_type=int(EventType.EV_S_CRTM_VERSION),
+        digests=[(int(TpmAlgorithmId.SHA256), crtm_digest)],
+        event_data=b"",
+    )
+    log = EventLog.from_bytes(data=_build_first_event(spec_payload=spec_payload) + locality_event + crtm_event)
+
+    reconstructed = log.reconstruct_pcrs(algorithm=TpmAlgorithmId.SHA256)
+
+    seed = b"\x00" * (SHA256_SIZE - 1) + b"\x03"
+    testbase.assert_equal(reconstructed[0], _extend_sha256(current=seed, incoming=crtm_digest))
+    return
+
+def test_replay_does_not_extend_other_no_action_events() -> None:
+    """
+        MYT-391: an EV_NO_ACTION event on PCR 7 leaves PCR 7 untouched.
+    """
+    digest = hashlib.sha256(b"sep").digest()
+    spec_payload = _build_spec_id_event_payload(
+        algorithms=[(int(TpmAlgorithmId.SHA256), SHA256_SIZE)],
+    )
+    no_action = _build_pcr_event2(
+        pcr_index=7,
+        event_type=int(EventType.EV_NO_ACTION),
+        digests=[(int(TpmAlgorithmId.SHA256), hashlib.sha256(b"ignored").digest())],
+        event_data=b"vendor",
+    )
+    separator = _build_pcr_event2(
+        pcr_index=7,
+        event_type=int(EventType.EV_SEPARATOR),
+        digests=[(int(TpmAlgorithmId.SHA256), digest)],
+        event_data=b"",
+    )
+    log = EventLog.from_bytes(data=_build_first_event(spec_payload=spec_payload) + no_action + separator)
+
+    reconstructed = log.reconstruct_pcrs(algorithm=TpmAlgorithmId.SHA256)
+
+    testbase.assert_equal(reconstructed[7], _extend_sha256(current=b"\x00" * SHA256_SIZE, incoming=digest))
+    return
+
+def test_replay_supports_sm3_bank_name() -> None:
+    """
+        MYT-391: hashlib calls SM3 'sm3'; 'sm3_256' made SM3 replay fail
+        where hashlib offers SM3.
+    """
+    if "sm3" not in hashlib.algorithms_available:
+        from ccai.errors.exceptions import SkipError
+        raise SkipError("hashlib on this host does not offer sm3")
+    digest = hashlib.new("sm3", b"x").digest()
+    spec_payload = _build_spec_id_event_payload(algorithms=[(int(TpmAlgorithmId.SM3_256), 32)])
+    event = _build_pcr_event2(pcr_index=1, event_type=int(EventType.EV_SEPARATOR),
+                              digests=[(int(TpmAlgorithmId.SM3_256), digest)], event_data=b"")
+    log = EventLog.from_bytes(data=_build_first_event(spec_payload=spec_payload) + event)
+
+    reconstructed = log.reconstruct_pcrs(algorithm=TpmAlgorithmId.SM3_256)
+
+    expected = hashlib.new("sm3", b"\x00" * 32 + digest).digest()
+    testbase.assert_equal(reconstructed[1], expected)
+    return

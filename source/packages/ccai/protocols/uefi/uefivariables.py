@@ -29,6 +29,7 @@ import enum
 import fnmatch
 import os
 import re
+import shlex
 import struct
 import uuid
 
@@ -43,11 +44,12 @@ from ccai.protocols.uefi.uefiaspects import (
     resolve_aspects,
 )
 from ccai.protocols.uefi.ueficonst import guid_to_bytes
+from ccai.protocols.uefi.uefidmpstore import parse_dmpstore_records
 from ccai.protocols.uefi.uefiexceptions import (
     UefiTransportError,
     UefiVariableError,
 )
-from ccai.protocols.uefi.uefihelpers import datetime_to_efi_time
+from ccai.protocols.uefi.uefihelpers import datetime_to_efi_time, ucs2_encode
 from ccai.protocols.uefi.uefilogging import (
     UEFI_VARIABLE_CHANNEL,
     get_uefi_logger,
@@ -57,6 +59,7 @@ from ccai.protocols.uefi.uefilogging import (
 __all__ = [
     "EFI_BUFFER_TOO_SMALL",
     "EFI_CERT_TYPE_PKCS7_GUID",
+    "EFI_DEVICE_ERROR",
     "EFI_NOT_FOUND",
     "EFI_SECURITY_VIOLATION",
     "EFI_SUCCESS",
@@ -76,6 +79,7 @@ __all__ = [
 EFI_SUCCESS: int = 0
 EFI_UNSUPPORTED: int = 0x8000_0000_0000_0003
 EFI_BUFFER_TOO_SMALL: int = 0x8000_0000_0000_0005
+EFI_DEVICE_ERROR: int = 0x8000_0000_0000_0007
 EFI_NOT_FOUND: int = 0x8000_0000_0000_000E
 EFI_SECURITY_VIOLATION: int = 0x8000_0000_0000_001A
 
@@ -219,35 +223,74 @@ def _coerce_vendor_guid(vendor_guid: Union[str, uuid.UUID]) -> uuid.UUID:
 def build_auth2_descriptor(data: bytes,
                            time: datetime.datetime,
                            signer_key: Any,
-                           signer_cert: Any) -> bytes:
+                           signer_cert: Any,
+                           *,
+                           name: Optional[str] = None,
+                           vendor_guid: Optional[Union[str, uuid.UUID]] = None,
+                           attributes: Optional[UefiVariableAttributes] = None) -> bytes:
     """
         Assemble an ``EFI_VARIABLE_AUTHENTICATION_2`` descriptor per UEFI
         Specification §8.2.6.
 
         The descriptor is the concatenation of:
 
-        * 16 bytes of ``EFI_TIME`` for the timestamp;
+        * 16 bytes of ``EFI_TIME`` for the timestamp (UTC, with Pad1,
+          Nanosecond, TimeZone, Daylight and Pad2 set to 0 per §8.2.3);
         * 4 bytes ``dwLength`` (LE);
         * 2 bytes ``wRevision`` (``0x0200``, LE);
         * 2 bytes ``wCertificateType`` (``WIN_CERT_TYPE_EFI_GUID``, LE);
         * 16 bytes ``CertType`` (``EFI_CERT_TYPE_PKCS7_GUID``, mixed-endian);
-        * DER-encoded PKCS#7 SignedData over ``data``.
+        * DER-encoded detached PKCS#7 SignedData over the §8.2.6 digest
+          input ``VariableName (UCS-2, no NUL) || VendorGuid || Attributes
+          (UINT32 LE) || TimeStamp || Data``.
 
-        :param data: The payload to sign.  The caller is responsible for
-                     building the signed-digest input per §8.2.6 when a
-                     full variable write is performed; for a standalone
-                     descriptor (the structural helper form) the signer
-                     signs ``data`` directly.
+        ``name``, ``vendor_guid`` and ``attributes`` are required keyword
+        arguments: the signature covers them, so a descriptor built
+        without them is rejected by firmware.
+
+        :param data: The variable payload (the ``Data`` the firmware
+                     writes).
         :param time: Timezone-aware :class:`datetime.datetime` used as the
-                     ``EFI_TIME`` timestamp.
+                     ``EFI_TIME`` timestamp; converted to UTC and truncated
+                     to whole seconds.
         :param signer_key: A ``cryptography`` private key object.
         :param signer_cert: A ``cryptography`` X.509 certificate binding
                             the public key.
+        :param name: The variable name (for example ``"db"``).
+        :param vendor_guid: The variable vendor GUID.
+        :param attributes: The variable attributes written with the
+                           descriptor.
 
         :returns: The descriptor bytes, ready to prepend to the wire
                   payload.
         :raises: ConfigurationError
     """
+    missing: List[str] = []
+    if name is None:
+        missing.append("name")
+    if vendor_guid is None:
+        missing.append("vendor_guid")
+    if attributes is None:
+        missing.append("attributes")
+    if len(missing) > 0:
+        err_msg_lines = [
+            "build_auth2_descriptor: missing required keyword argument(s): {}.".format(", ".join(missing)),
+            "The UEFI 2.10 sec. 8.2.6 signature covers VariableName || VendorGuid || Attributes ||",
+            "TimeStamp || Data; a descriptor signed over 'data' alone is rejected by firmware.",
+            "HINT: call build_auth2_descriptor(data, time, signer_key, signer_cert,",
+            "      name=..., vendor_guid=..., attributes=...).",
+        ]
+        err_msg = os.linesep.join(err_msg_lines)
+        raise ConfigurationError(err_msg) from None
+
+    if not isinstance(name, str) or len(name) == 0:
+        err_msg_lines = [
+            "build_auth2_descriptor: 'name' must be a non-empty str.",
+            "GOT: value={!r} type={}".format(name, type(name).__name__),
+        ]
+        err_msg = os.linesep.join(err_msg_lines)
+        raise ConfigurationError(err_msg) from None
+
     # Lazy import so this module remains importable when the cryptography
     # dependency is not installed and the caller never touches the
     # authenticated-write path.
@@ -271,9 +314,23 @@ def build_auth2_descriptor(data: bytes,
         raise ConfigurationError(err_msg) from None
 
     payload = bytes(data)
+    resolved_guid = _coerce_vendor_guid(vendor_guid=vendor_guid)
 
     # datetime_to_efi_time rejects naive datetimes with ConfigurationError.
-    efi_time_bytes = datetime_to_efi_time(time)
+    # §8.2.3: the AUTHENTICATION_2 TimeStamp carries Pad1, Nanosecond,
+    # TimeZone, Daylight and Pad2 as zero, so encode the UTC instant at
+    # whole-second resolution.
+    datetime_to_efi_time(time)
+    utc_time = time.astimezone(datetime.timezone.utc).replace(microsecond=0)
+    efi_time_bytes = datetime_to_efi_time(utc_time)
+
+    signed_input = (
+        ucs2_encode(name)
+        + guid_to_bytes(resolved_guid)
+        + struct.pack("<I", int(attributes))
+        + efi_time_bytes
+        + payload
+    )
 
     # Build the detached-signature PKCS#7 SignedData blob.  The UEFI
     # specification requires:
@@ -282,7 +339,7 @@ def build_auth2_descriptor(data: bytes,
     #   * DER encoding.
     try:
         builder = pkcs7.PKCS7SignatureBuilder()
-        builder = builder.set_data(payload)
+        builder = builder.set_data(signed_input)
         builder = builder.add_signer(signer_cert, signer_key, hashes.SHA256())
         signed_der = builder.sign(
             encoding=serialization.Encoding.DER,
@@ -291,7 +348,7 @@ def build_auth2_descriptor(data: bytes,
                 pkcs7.PKCS7Options.NoCapabilities,
             ],
         )
-    except BaseException as sigerr:
+    except Exception as sigerr:
         err_msg_lines = [
             "build_auth2_descriptor: PKCS#7 signing raised an exception.",
             "EXCEPTION: {!r}".format(sigerr),
@@ -416,26 +473,9 @@ def _bytes_to_shell_hex(data: bytes) -> str:
     return rtnval
 
 
-# Pattern that isolates a single variable record in a ``dmpstore`` listing.
-# The shell's dmpstore output looks roughly like:
-#
-#   Variable NV+BS '8BE4DF61-93CA-11D2-AA0D-00E098032B8C:Boot0000' DataSize = 0x24
-#     00000000: 09 01 00 00 ...  ...
-#     00000010: 00 00 ...
-#   ...
-#
-# The regex tolerates variable whitespace and 4- or 8-hex attribute prefix
-# forms that some builds emit.
-
-_DMPSTORE_HEADER_RE = re.compile(
-    r"^\s*Variable\s+(?P<attr_tokens>[A-Z+]+)\s+"
-    r"'(?P<guid>[0-9a-fA-F-]{36}):(?P<name>[^']+)'\s+"
-    r"DataSize\s*=\s*0x(?P<size>[0-9a-fA-F]+)\s*$"
-)
-
-_DMPSTORE_DATA_RE = re.compile(
-    r"^\s*[0-9a-fA-F]{8}:\s+(?P<hex>(?:[0-9a-fA-F]{2}\s*)+?)(?:\s{2,}.*)?$"
-)
+# The ``dmpstore`` listing (header line with a GUID or GUID name, DumpHex
+# rows with '-' after the eighth byte, VT100 highlight escapes) is parsed by
+# the shared :mod:`ccai.protocols.uefi.uefidmpstore` parser.
 
 _DMPSTORE_ATTR_TOKEN_MAP = {
     "NV": UefiVariableAttributes.NON_VOLATILE,
@@ -478,87 +518,103 @@ def _parse_dmpstore_attr_tokens(tokens: str) -> UefiVariableAttributes:
     return rtnval
 
 
-def _parse_dmpstore_output(output: str) -> List[UefiVariable]:
+def _parse_dmpstore_output(output: str,
+                           default_guid: Optional[uuid.UUID] = None) -> List[UefiVariable]:
     """
         Parse the textual output of a UEFI Shell ``dmpstore`` command into
         a list of :class:`UefiVariable` records.
 
-        The parser tolerates minor whitespace variation but is otherwise
-        strict about the header / hex-row layout.  Unknown lines are
-        ignored so that shell banners or prompts do not destabilize the
-        parse.
+        Uses the shared EDK2-format parser
+        (:func:`ccai.protocols.uefi.uefidmpstore.parse_dmpstore_records`).
+        Unknown lines are ignored so that shell banners or prompts do not
+        destabilize the parse.
 
         :param output: The raw stdout of a ``dmpstore`` invocation.
+        :param default_guid: The GUID passed with ``dmpstore -guid``; used
+                             when the shell prints a GUID *name* this
+                             package does not know.
 
         :returns: A list of :class:`UefiVariable`; empty when no
                   variables matched.
-        :raises: UefiVariableError
+        :raises: UefiVariableError when a record's hex rows hold fewer
+                 bytes than its ``DataSize`` or its vendor GUID cannot be
+                 resolved.
     """
-    records: List[UefiVariable] = []
+    records, _ = parse_dmpstore_records(output=output, default_guid=default_guid)
 
-    current_name: Optional[str] = None
-    current_guid: Optional[uuid.UUID] = None
-    current_attrs: Optional[UefiVariableAttributes] = None
-    current_bytes: bytearray = bytearray()
-    current_size: int = 0
+    rtnval: List[UefiVariable] = []
+    for record in records:
+        if record.vendor_guid is None:
+            err_msg_lines = [
+                "dmpstore printed a vendor GUID name that cannot be resolved to a GUID.",
+                "NAME: {}".format(record.name),
+                "GUID NAME: {!r}".format(record.guid_text),
+                "HINT: read the variable with an explicit vendor GUID (dmpstore -guid).",
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiVariableError(err_msg, name=record.name)
 
-    def _finalize() -> None:
-        """
-            Push the current in-progress record onto ``records`` if one
-            exists.
-        """
-        if current_name is None:
-            return
-        if current_guid is None:
-            return
-        if current_attrs is None:
-            return
-        record = UefiVariable(
-            name=current_name,
-            vendor_guid=current_guid,
-            attributes=current_attrs,
-            data=bytes(current_bytes[:current_size]),
+        if len(record.data) < record.declared_size:
+            err_msg_lines = [
+                "dmpstore hex rows hold fewer bytes than the header's DataSize.",
+                "NAME: {}".format(record.name),
+                "VENDOR GUID: {}".format(record.vendor_guid),
+                "DATASIZE: {}".format(record.declared_size),
+                "COLLECTED: {}".format(len(record.data)),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiVariableError(err_msg, name=record.name, vendor_guid=record.vendor_guid)
+
+        variable = UefiVariable(
+            name=record.name,
+            vendor_guid=record.vendor_guid,
+            attributes=_parse_dmpstore_attr_tokens(record.attr_tokens),
+            data=record.data[:record.declared_size],
         )
-        records.append(record)
-        return
+        rtnval.append(variable)
 
-    for raw_line in output.splitlines():
-        header_match = _DMPSTORE_HEADER_RE.match(raw_line)
-        if header_match is not None:
-            _finalize()
+    return rtnval
 
-            attr_tokens = header_match.group("attr_tokens")
-            guid_text = header_match.group("guid")
-            name_text = header_match.group("name")
-            size_hex = header_match.group("size")
 
-            current_attrs = _parse_dmpstore_attr_tokens(attr_tokens)
-            try:
-                current_guid = uuid.UUID(guid_text)
-            except ValueError as verr:
-                err_msg_lines = [
-                    "dmpstore output contained an invalid GUID.",
-                    "OBSERVED: {!r}".format(guid_text),
-                ]
-                err_msg = os.linesep.join(err_msg_lines)
-                raise UefiVariableError(err_msg) from verr
+# UEFI Shell SHELL_NOT_FOUND exit status (ShellBase.h).
+SHELL_NOT_FOUND_STATUS: int = 0x0E
 
-            current_name = name_text
-            current_size = int(size_hex, 16)
-            current_bytes = bytearray()
-            continue
+_SHELL_NOT_FOUND_MARKERS = ("not found", "no matching variable")
+_HOST_NOT_FOUND_MARKERS = ("no such file",)
 
-        data_match = _DMPSTORE_DATA_RE.match(raw_line)
-        if data_match is not None and current_name is not None:
-            hex_text = data_match.group("hex")
-            hex_tokens = hex_text.split()
-            for token in hex_tokens:
-                current_bytes.append(int(token, 16))
-            continue
 
-    _finalize()
+def _read_failure_efi_status(status: Optional[int],
+                             stdout: Optional[str],
+                             stderr: Optional[str],
+                             not_found_markers: Tuple[str, ...],
+                             not_found_status: Optional[int] = None) -> int:
+    """
+        Classify a failed variable read.  Only a real not-found signal maps
+        to ``EFI_NOT_FOUND`` (which callers such as
+        :class:`UefiBootManager` treat as "variable absent"); a tool,
+        transport or status-probe failure maps to ``EFI_DEVICE_ERROR``.
 
-    return records
+        :param status: The command's exit status.
+        :param stdout: Captured stdout.
+        :param stderr: Captured stderr.
+        :param not_found_markers: Lower-case texts that signal not-found.
+        :param not_found_status: An exit status that by itself signals
+                                 not-found, if the tool has one.
+
+        :returns: ``EFI_NOT_FOUND`` or ``EFI_DEVICE_ERROR``.
+    """
+    if not_found_status is not None and status == not_found_status:
+        rtnval = EFI_NOT_FOUND
+        return rtnval
+
+    haystack = " ".join([text for text in (stdout, stderr) if text is not None]).lower()
+    for marker in not_found_markers:
+        if marker in haystack:
+            rtnval = EFI_NOT_FOUND
+            return rtnval
+
+    rtnval = EFI_DEVICE_ERROR
+    return rtnval
 
 
 # ---------------------------------------------------------------------------
@@ -608,27 +664,42 @@ class _ShellVariableBackend(_BackendBase):
                 "Shell dmpstore returned a non-zero status.",
                 "COMMAND: {}".format(command),
                 "STATUS: {}".format(status),
+                "STDOUT: {}".format(stdout),
             ]
             err_msg = os.linesep.join(err_msg_lines)
             raise UefiVariableError(
                 err_msg,
                 name=name,
                 vendor_guid=vendor_guid,
-                efi_status=EFI_NOT_FOUND,
+                efi_status=_read_failure_efi_status(
+                    status=status, stdout=stdout, stderr=stderr,
+                    not_found_markers=_SHELL_NOT_FOUND_MARKERS,
+                    not_found_status=SHELL_NOT_FOUND_STATUS,
+                ),
             )
 
-        parsed = _parse_dmpstore_output(stdout if stdout is not None else "")
+        stdout_text = stdout if stdout is not None else ""
+        parsed = _parse_dmpstore_output(stdout_text, default_guid=vendor_guid)
         if len(parsed) == 0:
+            # EDK2 dmpstore reports a missing variable with its own text
+            # ("No matching variables found") and SHELL_NOT_FOUND; empty
+            # or unrecognised output with a success status is not
+            # evidence of absence (lost console output, wrong prompt).
+            empty_status = _read_failure_efi_status(
+                status=status, stdout=stdout, stderr=stderr,
+                not_found_markers=_SHELL_NOT_FOUND_MARKERS,
+            )
             err_msg_lines = [
                 "Shell dmpstore returned no records for the requested variable.",
                 "COMMAND: {}".format(command),
+                "STDOUT: {}".format(stdout_text[:256]),
             ]
             err_msg = os.linesep.join(err_msg_lines)
             raise UefiVariableError(
                 err_msg,
                 name=name,
                 vendor_guid=vendor_guid,
-                efi_status=EFI_NOT_FOUND,
+                efi_status=empty_status,
             )
 
         rtnval = parsed[0]
@@ -771,6 +842,17 @@ class _HostOsVariableBackend(_BackendBase):
 
             :returns: The absolute efivarfs path.
         """
+        if not isinstance(name, str) or len(name) == 0 or "/" in name or "\x00" in name:
+            err_msg_lines = [
+                "Host OS backend: variable name cannot form an efivarfs file name.",
+                "GOT: value={!r}".format(name),
+                "HINT: efivarfs entries are '<Name>-<GUID>'; the name must be non-empty",
+                "      and contain no '/' or NUL.",
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiVariableError(err_msg, name=name if isinstance(name, str) else None,
+                                    vendor_guid=vendor_guid)
+
         rtnval = "/sys/firmware/efi/efivars/{}-{}".format(name, str(vendor_guid))
         return rtnval
 
@@ -792,7 +874,7 @@ class _HostOsVariableBackend(_BackendBase):
         path = self._efivarfs_path(name=name, vendor_guid=vendor_guid)
         # cat into a hex-safe transport: xxd -p -c0 prints the whole file
         # as a single lowercase hex string.
-        command = "xxd -p -c0 {}".format(path)
+        command = "xxd -p -c0 {}".format(shlex.quote(path))
         status, stdout, stderr = self._agent.run_cmd(
             command=command, aspects=aspects,
         )
@@ -802,13 +884,17 @@ class _HostOsVariableBackend(_BackendBase):
                 "Host OS read of efivarfs entry failed.",
                 "COMMAND: {}".format(command),
                 "STATUS: {}".format(status),
+                "STDERR: {}".format(stderr),
             ]
             err_msg = os.linesep.join(err_msg_lines)
             raise UefiVariableError(
                 err_msg,
                 name=name,
                 vendor_guid=vendor_guid,
-                efi_status=EFI_NOT_FOUND,
+                efi_status=_read_failure_efi_status(
+                    status=status, stdout=stdout, stderr=stderr,
+                    not_found_markers=_HOST_NOT_FOUND_MARKERS,
+                ),
             )
 
         hex_text = (stdout if stdout is not None else "").strip().replace("\n", "").replace("\r", "")
@@ -824,7 +910,7 @@ class _HostOsVariableBackend(_BackendBase):
                 err_msg,
                 name=name,
                 vendor_guid=vendor_guid,
-                efi_status=EFI_NOT_FOUND,
+                efi_status=EFI_DEVICE_ERROR,
             ) from verr
 
         if len(raw) < 4:
@@ -875,7 +961,7 @@ class _HostOsVariableBackend(_BackendBase):
             "chattr -i {path} 2>/dev/null ; "
             "printf '%s' {hex} | xxd -r -p > {path} ; "
             "rc=$? ; chattr +i {path} 2>/dev/null ; exit $rc"
-        ).format(path=path, hex=hex_text)
+        ).format(path=shlex.quote(path), hex=hex_text)
 
         status, stdout, stderr = self._agent.run_cmd(
             command=command, aspects=aspects,
@@ -1230,6 +1316,9 @@ class VariableStore:
                     time=signing_time,
                     signer_key=signer_key,
                     signer_cert=signer_cert,
+                    name=variable.name,
+                    vendor_guid=variable.vendor_guid,
+                    attributes=variable.attributes,
                 )
                 payload = descriptor + payload
             elif signer_key is not None or signer_cert is not None:

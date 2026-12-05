@@ -269,6 +269,15 @@ def test_uefi_cmd_aspects_prompt_pattern_accepts_bytes() -> None:
     testbase.assert_equal(aspects.prompt_pattern, b"FS0:\\>")
     return
 
+def test_uefi_cmd_aspects_prompt_pattern_rejects_invalid_regex() -> None:
+    """
+        MYT-067: ``prompt_pattern`` is a regular expression; an invalid one
+        is rejected when the aspects are built.
+    """
+    with testbase.raises(ConfigurationError):
+        UefiCmdAspects(prompt_pattern=b"Shell>(")
+    return
+
 def test_uefi_cmd_aspects_prompt_pattern_rejects_str() -> None:
     with testbase.raises(ConfigurationError):
         UefiCmdAspects(prompt_pattern="Shell>")  # type: ignore[arg-type]

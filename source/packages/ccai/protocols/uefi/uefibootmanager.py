@@ -241,6 +241,62 @@ def _find_ucs2_null_terminator(buf: bytes, start: int) -> int:
     raise UefiVariableError(err_msg) from None
 
 
+def _split_file_path_list(data: bytes) -> List[bytes]:
+    """
+        Split an ``EFI_LOAD_OPTION.FilePathList`` into its device paths
+        (UEFI 2.10 sec. 3.1.3): each path runs up to and including its
+        End-Entire node (``type=0x7F``, ``subtype=0xFF``).
+
+        :param data: The ``FilePathListLength`` bytes.
+
+        :returns: One byte string per device path.
+        :raises: UefiVariableError
+    """
+    paths: List[bytes] = []
+    path_start = 0
+    offset = 0
+    data_length = len(data)
+
+    while offset < data_length:
+        if data_length - offset < 4:
+            err_msg_lines = [
+                "EFI_LOAD_OPTION FilePathList ends inside a device-path node header.",
+                "OFFSET: {}".format(offset),
+                "FilePathListLength: {}".format(data_length),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiVariableError(err_msg) from None
+
+        node_type = data[offset]
+        node_subtype = data[offset + 1]
+        node_length = int.from_bytes(data[offset + 2:offset + 4], byteorder="little", signed=False)
+        if node_length < 4 or offset + node_length > data_length:
+            err_msg_lines = [
+                "EFI_LOAD_OPTION FilePathList holds a device-path node with an invalid length.",
+                "OFFSET: {}".format(offset),
+                "NODE LENGTH: {}".format(node_length),
+                "FilePathListLength: {}".format(data_length),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiVariableError(err_msg) from None
+
+        offset = offset + node_length
+        if node_type == 0x7F and node_subtype == 0xFF:
+            paths.append(bytes(data[path_start:offset]))
+            path_start = offset
+
+    if path_start < data_length:
+        err_msg_lines = [
+            "EFI_LOAD_OPTION FilePathList ends without an End-Entire device-path node.",
+            "FilePathListLength: {}".format(data_length),
+        ]
+        err_msg = os.linesep.join(err_msg_lines)
+        raise UefiVariableError(err_msg) from None
+
+    rtnval = paths
+    return rtnval
+
+
 @dataclass(frozen=True)
 class BootOption:
     """
@@ -255,21 +311,51 @@ class BootOption:
             EFI_DEVICE_PATH_PROTOCOL file_path_list[]  (file_path_list_length bytes)
             u8   optional_data[]
 
-        The ``file_path`` field stores the decoded :class:`DevicePath` that
-        firmware will hand to ``LoadImage``; the raw wire bytes are
-        recovered during encode via :func:`encode_device_path`.
+        ``FilePathList`` is a packed array of device paths, each ended by
+        an End-Entire node.  ``file_paths`` holds every one of them in
+        order; ``file_path`` is the first entry (the path firmware hands
+        to ``LoadImage``).  Constructing a :class:`BootOption` without
+        ``file_paths`` means ``file_paths == (file_path,)``.  The raw wire
+        bytes are recovered during encode via :func:`encode_device_path`.
         ``optional_data`` is opaque per UEFI section 3.1.3 and is preserved
         byte-for-byte.
 
         :ivar attributes: The :class:`LoadOptionAttribute` bitfield.
         :ivar description: The UCS-2 display text (BMP characters only).
-        :ivar file_path: The parsed :class:`DevicePath`.
+        :ivar file_path: The first parsed :class:`DevicePath`.
         :ivar optional_data: The opaque trailer bytes.
+        :ivar file_paths: Every :class:`DevicePath` of ``FilePathList``;
+                          ``file_paths[0] == file_path``.
     """
     attributes: LoadOptionAttribute
     description: str
     file_path: DevicePath
     optional_data: bytes = field(default=b"")
+    file_paths: Tuple[DevicePath, ...] = field(default=())
+
+    def __post_init__(self) -> None:
+        """
+            Normalise ``file_paths`` so that it always starts with
+            ``file_path``.
+
+            :raises: ConfigurationError
+        """
+        if len(self.file_paths) == 0:
+            object.__setattr__(self, "file_paths", (self.file_path,))
+            return
+
+        normalized = tuple(self.file_paths)
+        if normalized[0] != self.file_path:
+            err_msg_lines = [
+                "BootOption: 'file_paths[0]' must be 'file_path'.",
+                "HINT: 'file_path' is the first entry of the FilePathList; pass the",
+                "      additional device paths after it in 'file_paths'.",
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise ConfigurationError(err_msg) from None
+
+        object.__setattr__(self, "file_paths", normalized)
+        return
 
     @classmethod
     def decode(cls, data: bytes) -> "BootOption":
@@ -325,22 +411,34 @@ class BootOption:
         file_path_bytes = bytes(buffer[file_path_start:file_path_end])
         optional_data = bytes(buffer[file_path_end:])
 
-        try:
-            decoded_device_path = decode_device_path(data=file_path_bytes)
-        except Exception as dexc:
+        decoded_paths: List[DevicePath] = []
+        for path_bytes in _split_file_path_list(data=file_path_bytes):
+            try:
+                decoded_paths.append(decode_device_path(data=path_bytes))
+            except Exception as dexc:
+                err_msg_lines = [
+                    "EFI_LOAD_OPTION FilePathList failed to decode as a device path.",
+                    "FilePathListLength: {}".format(fpl_length),
+                    "PATH INDEX: {}".format(len(decoded_paths)),
+                    "INNER: {}".format(type(dexc).__name__),
+                ]
+                err_msg = os.linesep.join(err_msg_lines)
+                raise UefiVariableError(err_msg) from dexc
+
+        if len(decoded_paths) == 0:
             err_msg_lines = [
-                "EFI_LOAD_OPTION FilePathList failed to decode as a device path.",
+                "EFI_LOAD_OPTION FilePathList holds no device path.",
                 "FilePathListLength: {}".format(fpl_length),
-                "INNER: {}".format(type(dexc).__name__),
             ]
             err_msg = os.linesep.join(err_msg_lines)
-            raise UefiVariableError(err_msg) from dexc
+            raise UefiVariableError(err_msg) from None
 
         rtnval = cls(
             attributes=LoadOptionAttribute(attr_value),
             description=description_text,
-            file_path=decoded_device_path,
+            file_path=decoded_paths[0],
             optional_data=optional_data,
+            file_paths=tuple(decoded_paths),
         )
         return rtnval
 
@@ -365,9 +463,9 @@ class BootOption:
             err_msg = os.linesep.join(err_msg_lines)
             raise UefiError(err_msg) from uerr
 
-        # Encode the device path to its wire form.
+        # Encode every device path of the FilePathList to its wire form.
         try:
-            file_path_bytes = encode_device_path(path=self.file_path)
+            file_path_bytes = b"".join(encode_device_path(path=path) for path in self.file_paths)
         except Exception as dexc:
             err_msg_lines = [
                 "BootOption.encode: failed to encode file_path as a device path.",

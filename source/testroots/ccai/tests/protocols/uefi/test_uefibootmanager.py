@@ -1117,3 +1117,71 @@ def test_do_until_connection_failure_rejected_on_set_boot_order() -> None:
     with testbase.raises(SemanticError):
         ctx.manager.set_boot_order(indices=[0x0001], aspects=bad)
     return
+
+
+# ---------------------------------------------------------------------------
+# MYT-388: FilePathList holds every device path
+# ---------------------------------------------------------------------------
+
+_MYT388_END = bytes([0x7F, 0xFF, 0x04, 0x00])
+
+
+def _myt388_file_path_node(text: str) -> bytes:
+    body = (text + "\x00").encode("utf-16-le")
+    rtnval = bytes([0x04, 0x04]) + len(body + b"1234").to_bytes(2, "little") + body
+    return rtnval
+
+
+def _myt388_pci_node(function: int, device: int) -> bytes:
+    rtnval = bytes([0x01, 0x01, 0x06, 0x00, function, device])
+    return rtnval
+
+
+def _myt388_raw_option() -> bytes:
+    path_one = _myt388_file_path_node("\\EFI\\BOOT\\BOOTX64.EFI") + _MYT388_END
+    path_two = _myt388_pci_node(0, 0x1F) + _MYT388_END
+    file_path_list = path_one + path_two
+    description = "Two Paths\x00".encode("utf-16-le")
+    rtnval = (int(1).to_bytes(4, "little") + len(file_path_list).to_bytes(2, "little")
+              + description + file_path_list + b"OPT")
+    return rtnval
+
+def test_boot_option_round_trip_keeps_every_file_path() -> None:
+    """
+        MYT-388 (D20): FilePathList is an array of device paths; decode
+        keeps all of them in ``file_paths`` (``file_path`` is the first)
+        and encode re-emits them.
+    """
+    raw = _myt388_raw_option()
+    option = BootOption.decode(raw)
+    testbase.assert_equal(len(option.file_paths), 2)
+    testbase.assert_true(option.file_paths[0] == option.file_path)
+    testbase.assert_equal(option.optional_data, b"OPT")
+    testbase.assert_equal(option.encode(), raw)
+    return
+
+def test_boot_option_without_file_paths_defaults_to_file_path() -> None:
+    """
+        MYT-388: constructing with only ``file_path`` keeps the old shape.
+    """
+    option = BootOption.decode(_myt388_raw_option())
+    single = BootOption(attributes=option.attributes, description="One",
+                        file_path=option.file_path)
+    testbase.assert_equal(single.file_paths, (option.file_path,))
+
+    with testbase.raises(ConfigurationError):
+        BootOption(attributes=option.attributes, description="Bad",
+                   file_path=option.file_path, file_paths=(option.file_paths[1],))
+    return
+
+def test_boot_option_rejects_file_path_list_without_end_node() -> None:
+    """
+        MYT-388: a FilePathList that does not end with End-Entire is
+        malformed.
+    """
+    path = _myt388_pci_node(0, 0x1F)
+    raw = (int(1).to_bytes(4, "little") + len(path).to_bytes(2, "little")
+           + "X\x00".encode("utf-16-le") + path)
+    with testbase.raises(UefiVariableError):
+        BootOption.decode(raw)
+    return

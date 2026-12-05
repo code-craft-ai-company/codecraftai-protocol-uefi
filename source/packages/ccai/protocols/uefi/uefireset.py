@@ -42,6 +42,7 @@ from ccai.protocols.uefi.uefiaspects import (
     UefiCmdAspects,
     resolve_aspects,
 )
+from ccai.protocols.uefi.ueficlient import REDFISH_SYSTEM_ID_TOKEN
 from ccai.protocols.uefi.uefiexceptions import UefiError
 from ccai.protocols.uefi.uefilogging import (
     UEFI_RESET_CHANNEL,
@@ -111,7 +112,6 @@ _SHELL_RESET_FLAGS: Dict[ResetKind, str] = {
     ResetKind.WARM: "-w",
     ResetKind.COLD: "-c",
     ResetKind.SHUTDOWN: "-s",
-    ResetKind.PLATFORM_SPECIFIC: "-s",
 }
 
 _SSH_HOST_COMMANDS: Dict[ResetKind, str] = {
@@ -199,6 +199,8 @@ class SystemReset:
                                        ``agent.verify_connectivity()``
                                        after the reset until success or
                                        the completion timeout elapses.
+                                       Ignored for ``SHUTDOWN``, after
+                                       which the target stays off.
             :param aspects: Per-call aspects override.  Defaults to a
                             300-second completion_timeout and
                             10-second completion_interval when caller
@@ -243,6 +245,16 @@ class SystemReset:
         if wait_for_reconnect is False:
             self._logger.info(
                 "uefi.reset: wait_for_reconnect=False; returning without polling host=%s",
+                host,
+            )
+            return
+
+        if kind == ResetKind.SHUTDOWN:
+            # A powered-off target does not come back on its own; polling
+            # for a reconnect would only burn the completion timeout and
+            # then report a failure (MYT-393).
+            self._logger.info(
+                "uefi.reset: SHUTDOWN issued; not waiting for a reconnect host=%s",
                 host,
             )
             return
@@ -314,18 +326,32 @@ class SystemReset:
         """
             Dispatch a UEFI Shell ``reset`` command.
 
+            The shell ``reset`` command (UEFI Shell 2.2 / EDK2 ShellPkg
+            Reset.c) issues only EfiResetWarm (``-w``), EfiResetCold
+            (``-c``) and EfiResetShutdown (``-s``); there is no
+            EfiResetPlatformSpecific option, so PLATFORM_SPECIFIC raises.
+
             :param kind: Reset kind.
-            :param platform_specific_data: Optional PLATFORM_SPECIFIC
-                                           payload, appended as hex.
+            :param platform_specific_data: PLATFORM_SPECIFIC payload; not
+                                           expressible on the shell.
             :param aspects: Effective aspects.
+
+            :raises: UefiError
         """
-        flag = _SHELL_RESET_FLAGS[kind]
+        flag = _SHELL_RESET_FLAGS.get(kind)
+        if flag is None:
+            err_msg_lines = [
+                "SystemReset: the UEFI Shell 'reset' command cannot issue this reset kind.",
+                "KIND: {}".format(kind.value),
+                "TRANSPORT_KIND: {!r}".format(self._agent.transport_kind),
+                "HINT: the shell offers WARM (-w), COLD (-c) and SHUTDOWN (-s) only.",
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiError(err_msg, details=[
+                "kind={!r}".format(kind.value),
+            ]) from None
+
         command_parts: List[str] = ["reset", flag]
-
-        if kind == ResetKind.PLATFORM_SPECIFIC and platform_specific_data is not None:
-            hex_suffix = platform_specific_data.hex()
-            command_parts.append(hex_suffix)
-
         command = " ".join(command_parts)
 
         self._logger.debug(
@@ -368,7 +394,9 @@ class SystemReset:
         """
         reset_type = _REDFISH_RESET_TYPES[kind]
 
-        system_id = getattr(self._agent, "system_id", "Self")
+        # Without an explicit system id the Redfish client resolves the
+        # '{system_id}' token from the single /redfish/v1/Systems member.
+        system_id = getattr(self._agent, "system_id", REDFISH_SYSTEM_ID_TOKEN)
         path = _REDFISH_RESET_PATH_TEMPLATE.format(system_id=system_id)
 
         body_parts: List[str] = ['"ResetType": "{}"'.format(reset_type)]

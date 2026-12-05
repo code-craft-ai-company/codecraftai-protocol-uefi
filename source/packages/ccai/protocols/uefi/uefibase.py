@@ -26,6 +26,7 @@ import os
 import threading
 import time
 
+from datetime import timedelta
 from typing import Dict, Optional, Sequence, Tuple, Union
 
 from ccai.errors.exceptions import (
@@ -39,6 +40,7 @@ from ccai.protocols.uefi.uefiaspects import (
     DEFAULT_CMD_ASPECTS,
     LoggingPattern,
     UefiCmdAspects,
+    copy_cmd_aspects,
     resolve_aspects,
 )
 from ccai.protocols.uefi.ueficlient import UefiClient
@@ -110,9 +112,10 @@ class _NoOpMonitoredScope:
 def _import_monitored_scope() -> type:
     """
         Return the upstream :class:`MonitoredScope` class when it imports
-        cleanly AND has its internal ``global_scope_monitor`` /
-        ``ScopeMonitor`` references defined; otherwise return the local
-        no-op fallback.
+        cleanly AND its module defines the ``global_scope_monitor``
+        singleton binding (codecraftai-xmodules >= 1.4.1; the
+        ``ScopeMonitor`` class is imported lazily by the scope itself);
+        otherwise return the local no-op fallback.
 
         :returns: A context-manager class compatible with the expected
                   ``(label, message, timeout_ctx, notify_delay)`` shape.
@@ -121,9 +124,8 @@ def _import_monitored_scope() -> type:
         from ccai.xmodules.xlogging import monitoredscope as _mod
         upstream_cls = getattr(_mod, "MonitoredScope", None)
         has_global = hasattr(_mod, "global_scope_monitor")
-        has_scope_monitor_cls = hasattr(_mod, "ScopeMonitor")
 
-        if upstream_cls is not None and has_global and has_scope_monitor_cls:
+        if upstream_cls is not None and has_global:
             return upstream_cls
 
         return _NoOpMonitoredScope
@@ -489,10 +491,9 @@ class UefiBase:
               the SSH-host transport the stdout is additionally stripped
               and compared for equality, matching
               ``SshBase.verify_connectivity``.
-            * ``'redfish'`` — issues a GET against ``/redfish/v1/`` via
-              the derived class's :meth:`run_cmd` (which the derived
-              class maps to an HTTP GET) and returns ``True`` iff the
-              status code is ``200``.
+            * ``'redfish'`` — dispatches the Redfish verb line
+              ``GET /redfish/v1/`` via :meth:`run_cmd` and returns
+              ``True`` iff the HTTP status code is ``200``.
 
             :returns: ``True`` when the probe succeeded; ``False`` when
                       the probe failed or the underlying transport raised
@@ -511,7 +512,7 @@ class UefiBase:
                 if status == 0 and "Hello" in stdout:
                     vok = True
             elif self._transport_kind == "redfish":
-                status, _, _ = self.run_cmd(command="/redfish/v1/")
+                status, _, _ = self.run_cmd(command="GET /redfish/v1/")
                 if status == 200:
                     vok = True
             else:
@@ -818,7 +819,8 @@ class UefiBase:
             resolved.completion_timeout,
             resolved.completion_interval,
         )
-        monitor_delay = resolved.monitor_delay
+        # MonitoredScope takes its notify delay as a timedelta.
+        monitor_delay = timedelta(seconds=resolved.monitor_delay)
         logging_pattern = resolved.logging_pattern
 
         this_thr = threading.current_thread()
@@ -950,6 +952,133 @@ class UefiBase:
 
         rtnval = (status, stdout, stderr)
         return rtnval
+
+    def _run_cmd(self, runner: UefiClient, command: str,
+                       exp_status: Union[int, Sequence[int]] = 0,
+                       user: Optional[str] = None,
+                       aspects: Optional[UefiCmdAspects] = None) -> Tuple[int, str, str]:
+        """
+            Connected-call action-pattern engine used by
+            :class:`UefiSession`.  Dispatches a command on a persistent
+            ``runner`` (the session's long-lived :class:`UefiClient`)
+            according to ``aspects.action_pattern``:
+
+            * :data:`ActionPattern.SINGLE_CONNECTED_CALL` — one call on the
+              persistent client, log, return.
+            * :data:`ActionPattern.DO_UNTIL_CONNECTION_FAILURE` — repeat the
+              call every ``completion_interval`` until the connection fails.
+              The connection failure (:class:`ConnectionError` or one of
+              ``aspects.allowed_connection_exceptions``) is the loop's exit
+              signal and is re-raised to the caller; when
+              ``completion_timeout`` elapses first, :class:`TimeoutError`
+              is raised.
+            * Any other pattern raises :class:`SemanticError` (those are
+              :meth:`_run` patterns).
+
+            Each issuance reaches the client as a single call, so the
+            client's own pattern validation sees ``SINGLE_CALL``.
+
+            :param runner: The persistent :class:`UefiClient`.
+            :param command: The command string to run.
+            :param exp_status: The expected status code or a sequence of
+                               acceptable status codes.
+            :param user: The optional user-role name.
+            :param aspects: Optional per-call :class:`UefiCmdAspects`.
+
+            :returns: A ``(status, stdout, stderr)`` three-tuple.
+            :raises: ConfigurationError, SemanticError, TimeoutError,
+                     ConnectionError
+        """
+        self._ensure_runtime_dependencies()
+
+        resolved = resolve_aspects(passed=aspects, instance_default=self._aspects)
+        pattern = resolved.action_pattern
+
+        if pattern not in (ActionPattern.SINGLE_CONNECTED_CALL, ActionPattern.DO_UNTIL_CONNECTION_FAILURE):
+            err_msg_lines = [
+                "UefiBase._run_cmd only runs the connected-call action patterns.",
+                "PATTERN: {!r}".format(pattern),
+                "SUPPORTED: SINGLE_CONNECTED_CALL, DO_UNTIL_CONNECTION_FAILURE",
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise SemanticError(err_msg) from None
+
+        inner_aspects = copy_cmd_aspects(resolved, action_pattern=ActionPattern.SINGLE_CALL)
+        monitor_delay = timedelta(seconds=resolved.monitor_delay)
+        logging_pattern = resolved.logging_pattern
+
+        this_thr = threading.current_thread()
+        monmsg = "Thread failed to exit monitored scope. thid={} thname={} cmd={}".format(
+            this_thr.ident, this_thr.name, command,
+        )
+
+        status: Optional[int] = None
+        stdout: Optional[str] = None
+        stderr: Optional[str] = None
+
+        if pattern == ActionPattern.SINGLE_CONNECTED_CALL:
+            singular_toctx = _TimeoutContext(
+                resolved.inactivity_timeout, resolved.inactivity_interval,
+            )
+            with _MonitoredScope("RUNCMD-SINGLE_CONNECTED_CALL", monmsg, singular_toctx,
+                                 notify_delay=monitor_delay):
+                status, stdout, stderr = self._dispatch_inner(
+                    runner=runner, command=command, aspects=inner_aspects, user=user,
+                )
+
+            self._log_command_result(
+                command=command, status=status, stdout=stdout, stderr=stderr,
+                exp_status=exp_status, logging_pattern=logging_pattern,
+            )
+
+        else:
+            connection_failures = (ConnectionError,) + tuple(resolved.allowed_connection_exceptions)
+
+            completion_toctx = _TimeoutContext(
+                resolved.completion_timeout,
+                resolved.completion_interval,
+            )
+            completion_toctx.mark_begin()
+
+            while True:
+                iter_toctx = _TimeoutContext(
+                    resolved.inactivity_timeout, resolved.inactivity_interval,
+                )
+                try:
+                    with _MonitoredScope("RUNCMD-DO_UNTIL_CONNECTION_FAILURE", monmsg, iter_toctx,
+                                         notify_delay=monitor_delay):
+                        status, stdout, stderr = self._dispatch_inner(
+                            runner=runner, command=command, aspects=inner_aspects, user=user,
+                        )
+                except connection_failures as cerr:
+                    # The connection failure is the exit signal this
+                    # pattern waits for; hand it to the caller.
+                    self._logger.debug(
+                        "uefi.base: DO_UNTIL_CONNECTION_FAILURE observed the connection failure: %r", cerr,
+                    )
+                    raise
+
+                self._log_command_result(
+                    command=command, status=status, stdout=stdout, stderr=stderr,
+                    exp_status=exp_status, logging_pattern=logging_pattern,
+                )
+
+                if completion_toctx.final_attempt:
+                    self._raise_completion_timeout(
+                        completion_toctx=completion_toctx,
+                        what_for="connection failure",
+                        command=command,
+                        stdout=stdout,
+                        stderr=stderr,
+                    )
+                elif not completion_toctx.should_continue():
+                    completion_toctx.mark_final_attempt()
+
+                time.sleep(completion_toctx.interval)
+
+        rtnval = (status, stdout, stderr)
+        return rtnval
+
 
 
 def default_client_factory(transport_kind: str, transport: object,

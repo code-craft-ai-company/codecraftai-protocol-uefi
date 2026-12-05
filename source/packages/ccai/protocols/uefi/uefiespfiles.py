@@ -10,8 +10,8 @@
                VirtualMedia.
 
                The facade owns path normalization (UEFI ``\\``-separated
-               convention vs. POSIX), chunked base64 streaming for the SSH
-               and shell transports, and cross-transport error taxonomy.
+               convention vs. POSIX), chunked base64 streaming for the
+               SSH-host transport, and cross-transport error taxonomy.
                Callers do not branch on transport kind.  Raises
                :class:`UefiError` on file-system faults.
 
@@ -26,9 +26,10 @@ __credits__ = []
 
 import base64
 import os
+import shlex
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ccai.errors.exceptions import ConfigurationError
 
@@ -38,6 +39,7 @@ from ccai.protocols.uefi.uefiaspects import (
     resolve_aspects,
 )
 from ccai.protocols.uefi.uefiexceptions import UefiError
+from ccai.protocols.uefi.uefishell import EDK2_LS_ROW_REGEX
 
 
 # ---------------------------------------------------------------------------
@@ -347,6 +349,20 @@ class _AbstractEspBackend:
         err_msg = os.linesep.join(err_msg_lines)
         raise UefiError(err_msg)
 
+    def file_delete(self, path: str, aspects: UefiCmdAspects) -> None:
+        """
+            Delete the regular file ``path`` on the remote ESP.
+
+            :param path: Path of the file to delete.
+            :param aspects: Resolved :class:`UefiCmdAspects` for this call.
+        """
+        err_msg_lines = [
+            "_AbstractEspBackend.file_delete: subclass must override.",
+            "BACKEND: {}".format(type(self).__name__),
+        ]
+        err_msg = os.linesep.join(err_msg_lines)
+        raise UefiError(err_msg)
+
     def file_exists(self, path: str, aspects: UefiCmdAspects) -> bool:
         """
             Return ``True`` if ``path`` exists and is a regular file.
@@ -413,21 +429,22 @@ class _AbstractEspBackend:
 
 class _ShellEspBackend(_AbstractEspBackend):
     """
-        UEFI Shell backend.  Drives ``ls``, ``cp``, ``type`` through the
+        UEFI Shell backend.  Drives ``ls`` through the
         agent's :meth:`UefiAgent.run_cmd`.  Paths are normalized to the
         UEFI convention (``FS0:\\EFI\\BOOT\\foo``).
 
-        Large-file streaming note:
-            ``file_push`` encodes the source bytes as base64 and appends
-            chunks through repeated shell commands.  Extremely large files
-            over a slow serial link will be rate-limited by the underlying
-            transport; callers should prefer Redfish / ssh-host for large
-            payloads.
+        File transfer note:
+            ``file_push`` and ``file_pull`` raise :class:`UefiError`: the
+            UEFI Shell cannot write or read a file's exact bytes over a
+            console.  Use the ssh-host transport (or Redfish VirtualMedia)
+            for ESP file transfer.
     """
 
     def file_push(self, local: str, remote: str, aspects: UefiCmdAspects) -> None:
         """
-            Upload ``local`` to ``remote`` on the ESP via the UEFI Shell.
+            Refused: the UEFI Shell has no command that writes arbitrary
+            bytes received over a console into a file, so a binary upload
+            cannot be carried by the serial / ipmi-sol transports.
 
             :param local: Local source file path.
             :param remote: Destination UEFI-convention path.
@@ -435,21 +452,15 @@ class _ShellEspBackend(_AbstractEspBackend):
 
             :raises: UefiError
         """
-        shell_remote = _to_shell_path(posix_path=remote, volume_alias=self._volume_alias)
-        source_size = os.path.getsize(local)
-
-        self._stream_local_to_shell(
-            local=local,
-            shell_remote=shell_remote,
-            source_size=source_size,
-            aspects=aspects,
-        )
+        self._raise_binary_transfer_unsupported(operation="file_push", remote=remote)
         return
 
     def file_pull(self, remote: str, local: str, aspects: UefiCmdAspects) -> None:
         """
-            Download ``remote`` from the ESP via the UEFI Shell ``type``
-            command.
+            Refused: the UEFI Shell ``type`` command renders text, it does
+            not reproduce a file's bytes (NUL, UCS-2 and line-ending
+            handling alter the payload), so a binary download cannot be
+            carried by the serial / ipmi-sol transports.
 
             :param remote: Source UEFI-convention path.
             :param local: Local destination path.
@@ -457,28 +468,41 @@ class _ShellEspBackend(_AbstractEspBackend):
 
             :raises: UefiError
         """
-        shell_remote = _to_shell_path(posix_path=remote, volume_alias=self._volume_alias)
-        quoted_remote = _quote_shell_token(token=shell_remote)
-        command = "type {}".format(quoted_remote)
+        self._raise_binary_transfer_unsupported(operation="file_pull", remote=remote)
+        return
+
+    def file_delete(self, path: str, aspects: UefiCmdAspects) -> None:
+        """
+            Delete ``path`` with the UEFI Shell ``rm`` command.
+
+            :param path: UEFI-convention or POSIX path.
+            :param aspects: Resolved :class:`UefiCmdAspects`.
+
+            :raises: UefiError
+        """
+        shell_path = _to_shell_path(posix_path=path, volume_alias=self._volume_alias)
+        quoted_path = _quote_shell_token(token=shell_path)
+        command = "rm -q {}".format(quoted_path)
 
         status, stdout, stderr = self._agent.run_cmd(command=command, aspects=aspects)
-
         self._raise_on_access_denied(
             command=command,
             status=status,
             stdout=stdout,
             stderr=stderr,
-            path=shell_remote,
+            path=shell_path,
         )
 
-        # The shell `type` command returns the raw file contents.  Production
-        # firmware may interleave prompt noise; a defensive implementation
-        # strips any trailing shell prompt residue.
-        payload_text = stdout if stdout is not None else ""
-        payload = payload_text.encode("utf-8")
-
-        with open(local, "wb") as stream:
-            stream.write(payload)
+        if status != 0:
+            err_msg_lines = [
+                "ShellEspBackend.file_delete: 'rm' failed.",
+                "COMMAND: {}".format(command),
+                "STATUS: {}".format(status),
+                "PATH: {}".format(shell_path),
+                "STDOUT: {}".format(stdout),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiError(err_msg)
 
         return
 
@@ -606,71 +630,26 @@ class _ShellEspBackend(_AbstractEspBackend):
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _stream_local_to_shell(self, local: str,
-                                     shell_remote: str,
-                                     source_size: int,
-                                     aspects: UefiCmdAspects) -> None:
+    def _raise_binary_transfer_unsupported(self, operation: str, remote: str) -> None:
         """
-            Stream ``local`` into ``shell_remote`` in ``self._chunk_size``
-            chunks using base64-encoded append commands.  The UEFI Shell
-            does not expose stdin redirection uniformly, so we rely on the
-            ``cp``/``echo``/``type`` triad surfaced by most Tianocore
-            implementations.
+            Raise the uniform "binary transfer over the UEFI Shell console is
+            not supported" error, naming the transports that can carry it.
 
-            This helper is intentionally transport-agnostic: it issues the
-            same command shapes regardless of serial / ipmi-sol.  Concrete
-            UEFI Shell implementations that lack base64 are out of scope
-            for v1 and should prefer the SSH-to-host or Redfish backends.
-
-            :param local: Local source path.
-            :param shell_remote: Normalized UEFI remote path.
-            :param source_size: Size of the source file in bytes.
-            :param aspects: Resolved :class:`UefiCmdAspects`.
+            :param operation: The requested operation name.
+            :param remote: The requested remote path (for diagnostics).
 
             :raises: UefiError
         """
-        quoted_remote = _quote_shell_token(token=shell_remote)
-
-        # Issue an initial truncation command so that the target starts empty.
-        truncate_cmd = "rm {}".format(quoted_remote)
-        self._agent.run_cmd(command=truncate_cmd, aspects=aspects)
-
-        bytes_sent = 0
-        with open(local, "rb") as stream:
-            while True:
-                chunk = stream.read(self._chunk_size)
-                if len(chunk) == 0:
-                    break
-
-                encoded = base64.b64encode(chunk).decode("ascii")
-                append_cmd = "espwrite {} {}".format(quoted_remote, encoded)
-
-                status, stdout, stderr = self._agent.run_cmd(
-                    command=append_cmd,
-                    aspects=aspects,
-                )
-                self._raise_on_access_denied(
-                    command=append_cmd,
-                    status=status,
-                    stdout=stdout,
-                    stderr=stderr,
-                    path=shell_remote,
-                )
-
-                bytes_sent = bytes_sent + len(chunk)
-
-        if bytes_sent != source_size:
-            err_msg_lines = [
-                "ShellEspBackend.file_push: byte-count mismatch after streaming.",
-                "LOCAL: {}".format(local),
-                "REMOTE: {}".format(shell_remote),
-                "EXPECTED: {}".format(source_size),
-                "OBSERVED: {}".format(bytes_sent),
-            ]
-            err_msg = os.linesep.join(err_msg_lines)
-            raise UefiError(err_msg)
-
-        return
+        err_msg_lines = [
+            "ShellEspBackend.{}: binary file transfer over the UEFI Shell console is not supported.".format(
+                operation),
+            "REMOTE: {}".format(remote),
+            "TRANSPORT: {}".format(getattr(self._agent, "transport_kind", "serial/ipmi-sol")),
+            "HINT: the UEFI Shell has no byte-exact file write/read command; push and pull ESP files",
+            "      through the 'ssh-host' transport (OS-mounted ESP) or Redfish VirtualMedia.",
+        ]
+        err_msg = os.linesep.join(err_msg_lines)
+        raise UefiError(err_msg)
 
     def _list_parent(self, path: str,
                            aspects: UefiCmdAspects) -> Optional[Dict[str, EspDirEntry]]:
@@ -767,12 +746,14 @@ class _ShellEspBackend(_AbstractEspBackend):
     def _parse_ls_output(self, output: str) -> List[EspDirEntry]:
         """
             Parse a UEFI Shell ``ls`` output block into a list of
-            :class:`EspDirEntry`.  The expected line format is::
+            :class:`EspDirEntry`.  The EDK2 row format is::
 
-                <date> <time> <attr> <size> <name>
+                <date>  <time> [<DIR>] [attr] <size>  <name>
 
-            where ``<attr>`` is a column containing ``<DIR>`` for
-            directories.  Blank lines, header lines, and lines containing
+            (:data:`ccai.protocols.uefi.uefishell.EDK2_LS_ROW_REGEX`; the
+            name is the rest of the line).  Rows without a size column
+            fall back to a token parser that takes the last token as the
+            name.  Blank lines, header lines, and lines containing
             ``Directory of:`` / ``file(s)`` / ``bytes`` markers are
             skipped.  The loose parser is designed to tolerate minor
             formatting variations across firmware implementations.
@@ -798,11 +779,26 @@ class _ShellEspBackend(_AbstractEspBackend):
             if lower.startswith("volume"):
                 continue
 
+            edk2_match = EDK2_LS_ROW_REGEX.match(line)
+            if edk2_match is not None:
+                # EDK2 layout: the name is the rest of the line (MYT-582).
+                edk2_name = edk2_match.group("name")
+                if edk2_name == "." or edk2_name == "..":
+                    continue
+                rtnval.append(EspDirEntry(
+                    name=edk2_name,
+                    size=int(edk2_match.group("size").replace(",", "")),
+                    is_directory=edk2_match.group("dir") is not None,
+                    modified="{} {}".format(edk2_match.group("date"), edk2_match.group("time").strip()),
+                ))
+                continue
+
             tokens = line.split()
             if len(tokens) < 3:
                 continue
 
-            # The trailing token is the name.  The size / attribute column
+            # Legacy layout without a size column for directories: the
+            # trailing token is the name.  The size / attribute column
             # appears before it.  We recognize <DIR> anywhere in the line
             # as the directory marker.
             is_directory = "<DIR>" in tokens
@@ -913,21 +909,13 @@ class _HostOsEspBackend(_AbstractEspBackend):
             :raises: UefiError
         """
         remote_posix = _to_host_posix_path(path=remote, esp_mount=self._esp_mount)
+        quoted_remote = shlex.quote(remote_posix)
         source_size = os.path.getsize(local)
 
         # Truncate the destination.
-        truncate_cmd = ": > '{}'".format(remote_posix)
-        status, stdout, stderr = self._agent.run_cmd(
-            command=truncate_cmd,
-            aspects=aspects,
-        )
-        self._raise_on_eacces(
-            command=truncate_cmd,
-            status=status,
-            stdout=stdout,
-            stderr=stderr,
-            path=remote_posix,
-        )
+        truncate_cmd = ": > {}".format(quoted_remote)
+        self._run_checked(operation="file_push", command=truncate_cmd, path=remote_posix,
+                          aspects=aspects)
 
         bytes_sent = 0
         with open(local, "rb") as stream:
@@ -939,31 +927,33 @@ class _HostOsEspBackend(_AbstractEspBackend):
                 encoded = base64.b64encode(chunk).decode("ascii")
                 seek_blocks = bytes_sent
                 append_cmd = (
-                    "printf %s '{}' | base64 -d | "
-                    "dd of='{}' bs=1 seek={} conv=notrunc status=none"
-                ).format(encoded, remote_posix, seek_blocks)
+                    "printf %s {} | base64 -d | "
+                    "dd of={} bs=1 seek={} conv=notrunc status=none"
+                ).format(shlex.quote(encoded), quoted_remote, seek_blocks)
 
-                status, stdout, stderr = self._agent.run_cmd(
-                    command=append_cmd,
-                    aspects=aspects,
-                )
-                self._raise_on_eacces(
-                    command=append_cmd,
-                    status=status,
-                    stdout=stdout,
-                    stderr=stderr,
-                    path=remote_posix,
-                )
+                # The pipeline status is dd's; a failed decode surfaces as a
+                # short write, which the size check below reports.
+                self._run_checked(operation="file_push", command=append_cmd, path=remote_posix,
+                                  aspects=aspects)
 
                 bytes_sent = bytes_sent + len(chunk)
 
-        if bytes_sent != source_size:
+        size_cmd = "wc -c < {}".format(quoted_remote)
+        _, size_stdout, _ = self._run_checked(operation="file_push", command=size_cmd,
+                                              path=remote_posix, aspects=aspects)
+        size_text = (size_stdout if size_stdout is not None else "").strip()
+        remote_size: Optional[int] = None
+        if size_text.isdigit():
+            remote_size = int(size_text)
+
+        if bytes_sent != source_size or remote_size != source_size:
             err_msg_lines = [
                 "HostOsEspBackend.file_push: byte-count mismatch after streaming.",
                 "LOCAL: {}".format(local),
                 "REMOTE: {}".format(remote_posix),
                 "EXPECTED: {}".format(source_size),
-                "OBSERVED: {}".format(bytes_sent),
+                "SENT: {}".format(bytes_sent),
+                "REMOTE_SIZE: {!r}".format(size_text),
             ]
             err_msg = os.linesep.join(err_msg_lines)
             raise UefiError(err_msg)
@@ -983,7 +973,7 @@ class _HostOsEspBackend(_AbstractEspBackend):
         """
         remote_posix = _to_host_posix_path(path=remote, esp_mount=self._esp_mount)
 
-        command = "base64 '{}'".format(remote_posix)
+        command = "base64 {}".format(shlex.quote(remote_posix))
         status, stdout, stderr = self._agent.run_cmd(command=command, aspects=aspects)
         self._raise_on_eacces(
             command=command,
@@ -1022,6 +1012,21 @@ class _HostOsEspBackend(_AbstractEspBackend):
             stream.write(decoded)
         return
 
+    def file_delete(self, path: str, aspects: UefiCmdAspects) -> None:
+        """
+            Delete the regular file ``path`` under the ESP mount.
+
+            :param path: UEFI or POSIX path.
+            :param aspects: Resolved :class:`UefiCmdAspects`.
+
+            :raises: UefiError
+        """
+        remote_posix = _to_host_posix_path(path=path, esp_mount=self._esp_mount)
+        command = "rm -f -- {}".format(shlex.quote(remote_posix))
+        self._run_checked(operation="file_delete", command=command, path=remote_posix,
+                          aspects=aspects)
+        return
+
     def file_exists(self, path: str, aspects: UefiCmdAspects) -> bool:
         """
             Return ``True`` when ``path`` exists and is a regular file.
@@ -1032,7 +1037,7 @@ class _HostOsEspBackend(_AbstractEspBackend):
             :returns: bool
         """
         remote_posix = _to_host_posix_path(path=path, esp_mount=self._esp_mount)
-        command = "test -f '{}'".format(remote_posix)
+        command = "test -f {}".format(shlex.quote(remote_posix))
         status, _, _ = self._agent.run_cmd(command=command, aspects=aspects)
         rtnval = status == 0
         return rtnval
@@ -1047,7 +1052,7 @@ class _HostOsEspBackend(_AbstractEspBackend):
             :returns: bool
         """
         remote_posix = _to_host_posix_path(path=path, esp_mount=self._esp_mount)
-        command = "test -d '{}'".format(remote_posix)
+        command = "test -d {}".format(shlex.quote(remote_posix))
         status, _, _ = self._agent.run_cmd(command=command, aspects=aspects)
         rtnval = status == 0
         return rtnval
@@ -1063,7 +1068,7 @@ class _HostOsEspBackend(_AbstractEspBackend):
             :raises: UefiError
         """
         remote_posix = _to_host_posix_path(path=path, esp_mount=self._esp_mount)
-        command = "ls -lA --time-style=long-iso '{}'".format(remote_posix)
+        command = "ls -lA --time-style=long-iso {}".format(shlex.quote(remote_posix))
         status, stdout, stderr = self._agent.run_cmd(command=command, aspects=aspects)
         self._raise_on_eacces(
             command=command,
@@ -1172,6 +1177,45 @@ class _HostOsEspBackend(_AbstractEspBackend):
 
         return rtnval
 
+    def _run_checked(self, operation: str,
+                           command: str,
+                           path: str,
+                           aspects: UefiCmdAspects) -> Tuple[Optional[int], Optional[str], Optional[str]]:
+        """
+            Run ``command`` and raise :class:`UefiError` when the host
+            reports permission denied or a non-zero exit status.
+
+            :param operation: Calling operation name (for diagnostics).
+            :param command: The host shell command.
+            :param path: The remote path involved (for diagnostics).
+            :param aspects: Resolved :class:`UefiCmdAspects`.
+
+            :returns: The ``(status, stdout, stderr)`` tuple.
+            :raises: UefiError
+        """
+        status, stdout, stderr = self._agent.run_cmd(command=command, aspects=aspects)
+        self._raise_on_eacces(
+            command=command,
+            status=status,
+            stdout=stdout,
+            stderr=stderr,
+            path=path,
+        )
+
+        if status != 0:
+            err_msg_lines = [
+                "HostOsEspBackend.{}: host command failed.".format(operation),
+                "COMMAND: {}".format(command if len(command) <= 256 else command[:256] + "..."),
+                "STATUS: {}".format(status),
+                "PATH: {}".format(path),
+                "STDERR: {}".format(stderr),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiError(err_msg)
+
+        rtnval = (status, stdout, stderr)
+        return rtnval
+
     def _raise_on_eacces(self, command: str,
                                status: Optional[int],
                                stdout: Optional[str],
@@ -1237,6 +1281,11 @@ class _RedfishEspBackend(_AbstractEspBackend):
         self._raise_unsupported(operation="file_pull")
         return
 
+    def file_delete(self, path: str, aspects: UefiCmdAspects) -> None:
+        """Not implemented; raises :class:`UefiError`."""
+        self._raise_unsupported(operation="file_delete")
+        return
+
     def file_exists(self, path: str, aspects: UefiCmdAspects) -> bool:
         """Not implemented; raises :class:`UefiError`."""
         self._raise_unsupported(operation="file_exists")
@@ -1273,9 +1322,9 @@ class _RedfishEspBackend(_AbstractEspBackend):
         err_msg_lines = [
             "Redfish ESP file operations not supported.",
             "OPERATION: {}".format(operation),
-            "HINT: route ESP file ops through the 'serial', 'ipmi-sol',",
-            "      or 'ssh-host' transport; Redfish VirtualMedia support",
-            "      is scoped to a future release.",
+            "HINT: route ESP file ops through the 'ssh-host' transport; the",
+            "      UEFI Shell transports ('serial', 'ipmi-sol') support listing",
+            "      only, and Redfish VirtualMedia support is scoped to a future release.",
         ]
         err_msg = os.linesep.join(err_msg_lines)
         raise UefiError(err_msg)
@@ -1292,7 +1341,10 @@ class EspFileProvider:
 
         Dispatches to a concrete backend based on ``agent.transport_kind``:
 
-        - ``serial`` / ``ipmi-sol``: UEFI Shell ``cp``/``ls``/``type``.
+        - ``serial`` / ``ipmi-sol``: UEFI Shell ``ls`` (listing and
+          existence probes only; ``file_push`` / ``file_pull`` raise
+          :class:`UefiError` because the shell console cannot carry a
+          file's exact bytes).
         - ``ssh-host``: OS-mounted ESP path ``/boot/efi`` (override via
           ``esp_mount`` arg).
         - ``redfish``: VirtualMedia upload + SFTP-like subresource
@@ -1431,6 +1483,21 @@ class EspFileProvider:
         effective = resolve_aspects(passed=aspects, instance_default=self._aspects)
 
         self._backend.file_pull(remote=remote, local=local, aspects=effective)
+        return
+
+    def file_delete(self, path: str,
+                          aspects: Optional[UefiCmdAspects] = None) -> None:
+        """
+            Delete the regular file ``path`` on the ESP.
+
+            :param path: UEFI or POSIX path.
+            :param aspects: Optional per-call aspects override.
+
+            :raises: UefiError, ConfigurationError
+        """
+        effective = resolve_aspects(passed=aspects, instance_default=self._aspects)
+
+        self._backend.file_delete(path=path, aspects=effective)
         return
 
     def file_exists(self, path: str,

@@ -46,6 +46,7 @@ from ccai.protocols.uefi.uefiaspects import (
     ActionPattern,
     DEFAULT_CMD_ASPECTS,
     UefiCmdAspects,
+    copy_cmd_aspects,
     resolve_aspects,
 )
 from ccai.protocols.uefi.ueficlient import UefiClient
@@ -65,6 +66,10 @@ from ccai.protocols.uefi.uefilogging import (
 DEFAULT_REBOOT_COMPLETION_TIMEOUT: float = 300.0
 DEFAULT_REBOOT_COMPLETION_INTERVAL: float = 10.0
 DEFAULT_REBOOT_GRACE_PERIOD: float = 30.0
+
+# Upper bound on the prompt wait of the UEFI Shell 'reset' dispatch (the
+# shell does not return to a prompt after a reset).
+DEFAULT_REBOOT_DISPATCH_TIMEOUT: float = 15.0
 
 
 # ---------------------------------------------------------------------------
@@ -457,12 +462,7 @@ class UefiSession(UefiBase):
         # Build the transport via the transport-kind dispatch.
         transport = self._build_transport(credential=credential, aspects=resolved)
 
-        try:
-            transport.connect(aspects=resolved)
-        except TypeError:
-            # Some transports accept no arguments on connect().  Degrade
-            # gracefully.
-            transport.connect()
+        transport.connect(aspects=resolved)
 
         # Build the client via the base-module's default_client_factory.
         client = default_client_factory(
@@ -478,10 +478,9 @@ class UefiSession(UefiBase):
     def _build_transport(self, credential: object, aspects: UefiCmdAspects) -> object:
         """
             Build the layer-2 transport matching ``self._transport_kind``.
-            Dispatch matches :meth:`UefiAgent._build_transport` in
-            spirit; the concrete transport classes are imported lazily
-            so the session module has no hard dependency on all four
-            transport implementations at import time.
+            Delegates to :func:`build_session_transport`, which constructs
+            the transports with the same arguments
+            :meth:`UefiAgent._create_client` uses.
 
             :param credential: The credential to pass to the transport
                                constructor.
@@ -490,52 +489,13 @@ class UefiSession(UefiBase):
             :returns: An :class:`IUefiTransport` instance.
             :raises: ConfigurationError
         """
-        kind = self._transport_kind
-
-        if kind == "serial":
-            from ccai.protocols.uefi.uefiserialtransport import UefiSerialTransport
-            transport = UefiSerialTransport(
-                host=self._host,
-                credential=credential,
-                aspects=aspects,
-            )
-            return transport
-
-        if kind == "redfish":
-            from ccai.protocols.uefi.uefiredfishtransport import UefiRedfishTransport
-            transport = UefiRedfishTransport(
-                host=self._host,
-                credential=credential,
-                aspects=aspects,
-            )
-            return transport
-
-        if kind == "ipmi-sol":
-            from ccai.protocols.uefi.uefiipmisoltransport import UefiIpmiSolTransport
-            transport = UefiIpmiSolTransport(
-                host=self._host,
-                credential=credential,
-                aspects=aspects,
-            )
-            return transport
-
-        if kind == "ssh-host":
-            from ccai.protocols.uefi.uefisshhosttransport import UefiSshHostTransport
-            transport = UefiSshHostTransport(
-                host=self._host,
-                credential=credential,
-                aspects=aspects,
-                jump=self._jump,
-                ssh_agent=self._ssh_agent,
-            )
-            return transport
-
-        err_msg_lines = [
-            "Unknown transport_kind for UefiSession._build_transport.",
-            "GOT: {!r}".format(kind),
-        ]
-        err_msg = os.linesep.join(err_msg_lines)
-        raise ConfigurationError(err_msg) from None
+        transport = build_session_transport(
+            transport_kind=self._transport_kind,
+            credential=credential,
+            ssh_agent=self._ssh_agent,
+            aspects=aspects,
+        )
+        return transport
 
     # -----------------------------------------------------------------------
     # run_cmd — persistent-channel command dispatch
@@ -616,7 +576,7 @@ class UefiSession(UefiBase):
         if pattern == ActionPattern.DO_UNTIL_CONNECTION_FAILURE:
             try:
                 status, stdout, stderr = self._run_cmd(
-                    runner=self._channel,
+                    runner=self._client,
                     command=command,
                     exp_status=exp_status,
                     user=user,
@@ -635,7 +595,7 @@ class UefiSession(UefiBase):
         # single reconnect then re-raise the original exception.
         try:
             status, stdout, stderr = self._run_cmd(
-                runner=self._channel,
+                runner=self._client,
                 command=command,
                 exp_status=exp_status,
                 user=user,
@@ -685,8 +645,6 @@ class UefiSession(UefiBase):
         completion_interval = DEFAULT_REBOOT_COMPLETION_INTERVAL
         grace_period = DEFAULT_REBOOT_GRACE_PERIOD
 
-        begin = time.time()
-
         self._reset_logger.info(
             "uefi.reset: session reboot begin host=%s completion_timeout=%ds",
             self._host, completion_timeout,
@@ -698,14 +656,25 @@ class UefiSession(UefiBase):
         # session's run_cmd single-reconnect semantics do not fire.  The
         # reset itself is the trigger for the expected transport drop;
         # the reconnect logic lives in the loop below, not in run_cmd.
+        # The reset is one connected call on the persistent client whatever
+        # pattern the session's aspects name.  The UEFI Shell does not
+        # return to a prompt after 'reset', so the prompt wait is capped.
+        reset_overrides = {"action_pattern": ActionPattern.SINGLE_CONNECTED_CALL}
+        if self._transport_kind in ("serial", "ipmi-sol") and \
+                resolved.inactivity_timeout > DEFAULT_REBOOT_DISPATCH_TIMEOUT:
+            reset_overrides["inactivity_timeout"] = DEFAULT_REBOOT_DISPATCH_TIMEOUT
+            reset_overrides["inactivity_interval"] = min(resolved.inactivity_interval,
+                                                         DEFAULT_REBOOT_DISPATCH_TIMEOUT)
+        reset_aspects = copy_cmd_aspects(resolved, **reset_overrides)
+
         try:
-            if self._channel is not None:
+            if self._client is not None:
                 self._run_cmd(
-                    runner=self._channel,
+                    runner=self._client,
                     command=reset_command,
                     exp_status=0,
                     user=None,
-                    aspects=resolved,
+                    aspects=reset_aspects,
                 )
         except (ConnectionError, TimeoutError, OSError, EOFError) as cerr:
             self._reset_logger.debug(
@@ -720,6 +689,10 @@ class UefiSession(UefiBase):
             # SemanticError must NEVER be caught per the repository
             # coding standards.
             raise
+        except (AttributeError, TypeError):
+            # Programming errors in the dispatch path are not reboot
+            # side effects; never log them away as one.
+            raise
         except Exception as cerr:
             self._reset_logger.warning(
                 "uefi.reset: unexpected exception during session reboot: %r",
@@ -731,13 +704,17 @@ class UefiSession(UefiBase):
         # transition state.
         self._drop_stale_client_and_channel()
 
+        # The reboot budget starts once the reset has been dispatched.
+        begin = time.time()
+
         time.sleep(grace_period)
 
-        # Reconnect loop with the same shape as UefiAgent.reboot.
+        # Reconnect loop with the same shape as UefiAgent.reboot; at least
+        # one reconnect attempt is always made.
         end_time = begin + completion_timeout
         last_exception: Optional[BaseException] = None
         reconnect_ok = False
-        while time.time() < end_time:
+        while True:
             try:
                 self._client = self._create_client(aspects=resolved)
                 self._channel = self._client.open_channel()
@@ -749,6 +726,8 @@ class UefiSession(UefiBase):
                     "uefi.reset: reconnect attempt failed host=%s err=%r",
                     self._host, rerr,
                 )
+            if time.time() >= end_time:
+                break
             time.sleep(completion_interval)
 
         if not reconnect_ok:
@@ -994,7 +973,8 @@ class UefiSession(UefiBase):
             rtnval = "reset -c"
             return rtnval
         if kind == "redfish":
-            rtnval = "POST /redfish/v1/Systems/{id}/Actions/ComputerSystem.Reset " \
+            # '{system_id}' is resolved by UefiRedfishClient.execute.
+            rtnval = "POST /redfish/v1/Systems/{system_id}/Actions/ComputerSystem.Reset " \
                     "{\"ResetType\":\"ForceRestart\"}"
             return rtnval
         if kind == "ssh-host":
@@ -1009,11 +989,56 @@ class UefiSession(UefiBase):
         raise ConfigurationError(err_msg) from None
 
 
+def build_session_transport(transport_kind: str, credential: object,
+                            ssh_agent: Optional[object],
+                            aspects: UefiCmdAspects) -> object:
+    """
+        Build the (unconnected) layer-2 transport for a session.  The
+        transports take ``(credential, aspects)``; the SSH-to-host transport
+        takes ``(ssh_agent, aspects)``.  The transport modules are imported
+        lazily so the session module does not depend on every transport's
+        optional extra at import time.
+
+        :param transport_kind: One of ``"serial"``, ``"redfish"``,
+                               ``"ipmi-sol"`` or ``"ssh-host"``.
+        :param credential: The credential for the serial / redfish /
+                           ipmi-sol transports.
+        :param ssh_agent: The SSH agent for the ssh-host transport.
+        :param aspects: The effective :class:`UefiCmdAspects`.
+
+        :returns: The transport instance.
+        :raises: ConfigurationError
+    """
+    if transport_kind == "serial":
+        from ccai.protocols.uefi.uefiserialtransport import UefiSerialTransport
+        rtnval: object = UefiSerialTransport(credential=credential, aspects=aspects)
+    elif transport_kind == "redfish":
+        from ccai.protocols.uefi.uefiredfishtransport import UefiRedfishTransport
+        rtnval = UefiRedfishTransport(credential=credential, aspects=aspects)
+    elif transport_kind == "ipmi-sol":
+        from ccai.protocols.uefi.uefiipmisoltransport import UefiIpmiSolTransport
+        rtnval = UefiIpmiSolTransport(credential=credential, aspects=aspects)
+    elif transport_kind == "ssh-host":
+        from ccai.protocols.uefi.uefisshhosttransport import UefiSshHostTransport
+        rtnval = UefiSshHostTransport(ssh_agent=ssh_agent, aspects=aspects)
+    else:
+        err_msg_lines = [
+            "Unknown transport_kind for UefiSession._build_transport.",
+            "GOT: {!r}".format(transport_kind),
+        ]
+        err_msg = os.linesep.join(err_msg_lines)
+        raise ConfigurationError(err_msg) from None
+
+    return rtnval
+
+
 __all__ = [
     "DEFAULT_REBOOT_COMPLETION_INTERVAL",
     "DEFAULT_REBOOT_COMPLETION_TIMEOUT",
+    "DEFAULT_REBOOT_DISPATCH_TIMEOUT",
     "DEFAULT_REBOOT_GRACE_PERIOD",
     "SESSION_SUPPORTED_PATTERNS",
     "SESSION_UNSUPPORTED_PATTERNS",
     "UefiSession",
+    "build_session_transport",
 ]

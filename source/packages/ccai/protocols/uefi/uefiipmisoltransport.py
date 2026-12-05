@@ -3,12 +3,10 @@
     :platform: Darwin, Linux, Unix, Windows
     :synopsis: Module containing the :class:`UefiIpmiSolTransport` class, a
                layer-2 byte-level transport that reaches a UEFI target's
-               console over IPMI Serial-Over-LAN.  Two backends are
-               supported: a default ``ipmitool`` subprocess backend that
-               drives ``ipmitool sol activate`` / ``ipmitool sol
-               deactivate`` and a soft-imported ``pyghmi`` backend that
-               negotiates the SOL payload in-process.  The transport
-               satisfies :class:`ccai.protocols.uefi.uefiinterfaces.IUefiTransport`.
+               console over IPMI Serial-Over-LAN through an ``ipmitool``
+               subprocess (``ipmitool sol activate`` / ``ipmitool sol
+               deactivate``).  The transport satisfies
+               :class:`ccai.protocols.uefi.uefiinterfaces.IUefiTransport`.
 
     .. moduleauthor:: Myron Walker <myron.walker@gmail.com>
 
@@ -25,7 +23,9 @@ import select
 import subprocess
 import time
 
-from typing import Any, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
+
+from ccai.errors.exceptions import ConfigurationError
 
 from ccai.protocols.uefi.uefiaspects import (
     DEFAULT_CMD_ASPECTS,
@@ -60,15 +60,13 @@ class UefiIpmiSolTransport:
         level protocol as a serial transport but carries bytes over the
         BMC's IPMI SOL payload rather than a direct UART.
 
-        The transport uses one of two backends:
-
-        * A default ``ipmitool`` subprocess backend that spawns
-          ``ipmitool sol activate`` and pumps its stdio.
-        * An optional ``pyghmi`` backend (selected with
-          ``use_pyghmi=True``) that negotiates the SOL payload inside
-          this process.  ``pyghmi`` is soft-imported on demand so that
-          minimal CI images that do not install the package still work
-          with the default subprocess backend.
+        The transport spawns ``ipmitool sol activate`` and pumps its
+        stdio.  The BMC password reaches ``ipmitool`` through the
+        ``IPMI_PASSWORD`` environment variable (``-E``), never through
+        the command line.  The former ``pyghmi`` backend never worked
+        (pyghmi's console has no ``write`` and its receive path is only
+        pumped by ``wait_for_rsp``) and has been removed;
+        ``use_pyghmi=True`` raises :class:`ConfigurationError`.
 
         The caller may request eviction of an existing SOL session with
         ``evict_existing=True``; when ``False`` (the default) an
@@ -95,18 +93,27 @@ class UefiIpmiSolTransport:
                                    when ``False`` (the default) an
                                    active session causes ``connect()``
                                    to raise.
-            :param use_pyghmi: When ``True``, use the ``pyghmi`` backend;
-                               when ``False`` (the default) use the
-                               ``ipmitool`` subprocess backend.
+            :param use_pyghmi: Must be ``False``; the ``pyghmi`` backend
+                               was removed.
+
+            :raises: ConfigurationError
         """
+        if use_pyghmi is not False:
+            err_msg_lines = [
+                "UefiIpmiSolTransport: the 'pyghmi' backend has been removed; 'use_pyghmi' must be False.",
+                "GOT: use_pyghmi={!r}".format(use_pyghmi),
+                "REASON: the backend never worked (pyghmi's Console has no 'write', and its receive",
+                "        path only runs inside Console.wait_for_rsp).",
+                "HINT: use the default 'ipmitool' subprocess backend.",
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise ConfigurationError(err_msg) from None
+
         self._credential = credential
         self._aspects = aspects
         self._evict_existing = evict_existing
-        self._use_pyghmi = use_pyghmi
 
         self._process: Optional[subprocess.Popen] = None
-        self._pyghmi_console: Optional[Any] = None
-        self._pyghmi_rx_buffer: bytearray = bytearray()
 
         self._read_buffer: bytearray = bytearray()
         self._connected: bool = False
@@ -166,10 +173,7 @@ class UefiIpmiSolTransport:
         while True:
             attempt_count += 1
             try:
-                if self._use_pyghmi:
-                    self._connect_pyghmi()
-                else:
-                    self._connect_ipmitool()
+                self._connect_ipmitool()
 
                 self._session_start_ts = time.monotonic()
                 self._connected = True
@@ -188,7 +192,7 @@ class UefiIpmiSolTransport:
                 err_msg_lines = [
                     "Timed out activating SOL session.",
                     "HOST: {}".format(self._credential.host),
-                    "BACKEND: {}".format("pyghmi" if self._use_pyghmi else "ipmitool"),
+                    "BACKEND: ipmitool",
                     "ATTEMPTS: {}".format(attempt_count),
                     "CONNECTION_TIMEOUT: {}".format(effective_aspects.connection_timeout),
                     "LAST_ERROR: {!r}".format(last_exc),
@@ -204,17 +208,12 @@ class UefiIpmiSolTransport:
             Tear down the SOL session.  Never raises; double-disconnect
             is a no-op.  For the subprocess backend the ``~.`` escape is
             sent to request an orderly ``ipmitool`` exit before
-            ``Popen.terminate`` / ``Popen.kill`` are applied.  For the pyghmi
-            backend the console's ``close`` method is invoked when
-            available.
+            ``Popen.terminate`` / ``Popen.kill`` are applied.
         """
         if not self._connected:
             return
 
-        if self._use_pyghmi:
-            self._disconnect_pyghmi()
-        else:
-            self._disconnect_ipmitool()
+        self._disconnect_ipmitool()
 
         self._connected = False
         self._session_start_ts = None
@@ -243,10 +242,7 @@ class UefiIpmiSolTransport:
             err_msg = os.linesep.join(err_msg_lines)
             raise UefiTransportError(err_msg, details=list(err_msg_lines[1:])) from None
 
-        if self._use_pyghmi:
-            bytes_written = self._send_pyghmi(data=data)
-        else:
-            bytes_written = self._send_ipmitool(data=data)
+        bytes_written = self._send_ipmitool(data=data)
 
         return bytes_written
 
@@ -279,10 +275,7 @@ class UefiIpmiSolTransport:
             del self._read_buffer[:max_bytes]
             return head
 
-        if self._use_pyghmi:
-            fresh_bytes = self._recv_pyghmi(max_bytes=max_bytes, timeout=timeout)
-        else:
-            fresh_bytes = self._recv_ipmitool(max_bytes=max_bytes, timeout=timeout)
+        fresh_bytes = self._recv_ipmitool(max_bytes=max_bytes, timeout=timeout)
 
         if len(fresh_bytes) > 0:
             self._read_buffer.extend(fresh_bytes)
@@ -359,10 +352,7 @@ class UefiIpmiSolTransport:
             # Cap the per-call timeout so we poll for the overall deadline.
             per_call_timeout = min(remaining, 0.5)
 
-            if self._use_pyghmi:
-                chunk = self._recv_pyghmi(max_bytes=DEFAULT_RECV_CHUNK, timeout=per_call_timeout)
-            else:
-                chunk = self._recv_ipmitool(max_bytes=DEFAULT_RECV_CHUNK, timeout=per_call_timeout)
+            chunk = self._recv_ipmitool(max_bytes=DEFAULT_RECV_CHUNK, timeout=per_call_timeout)
 
             if len(chunk) > 0:
                 accumulated.extend(chunk)
@@ -424,8 +414,10 @@ class UefiIpmiSolTransport:
     def _build_ipmitool_argv(self, subcommand_tokens: List[str]) -> List[str]:
         """
             Build an ``ipmitool`` argv with the shared interface / host /
-            user / password flags plus the caller-supplied subcommand
-            tokens.
+            user flags plus the caller-supplied subcommand tokens.  The
+            password is not on the command line (where other local users
+            can read it): ``-E`` makes ``ipmitool`` read ``IPMI_PASSWORD``
+            from the environment built by :meth:`_build_ipmitool_env`.
 
             :param subcommand_tokens: For example ``["sol", "activate"]``.
 
@@ -436,10 +428,21 @@ class UefiIpmiSolTransport:
             "-I", self._credential.interface,
             "-H", self._credential.host,
             "-U", self._credential.username,
-            "-P", self._credential.password,
+            "-E",
         ]
         argv.extend(subcommand_tokens)
         return argv
+
+    def _build_ipmitool_env(self) -> Dict[str, str]:
+        """
+            Build the child environment for ``ipmitool``: the current
+            environment plus ``IPMI_PASSWORD``.
+
+            :returns: The environment mapping.
+        """
+        rtnval = dict(os.environ)
+        rtnval["IPMI_PASSWORD"] = self._credential.password
+        return rtnval
 
     def _run_ipmitool_oneshot(self, subcommand_tokens: List[str],
                                     timeout_seconds: float) -> "subprocess.CompletedProcess":
@@ -463,6 +466,7 @@ class UefiIpmiSolTransport:
                 stderr=subprocess.PIPE,
                 timeout=timeout_seconds,
                 check=False,
+                env=self._build_ipmitool_env(),
             )
         except FileNotFoundError as fnferr:
             err_msg_lines = [
@@ -522,6 +526,7 @@ class UefiIpmiSolTransport:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                env=self._build_ipmitool_env(),
             )
         except FileNotFoundError as fnferr:
             err_msg_lines = [
@@ -752,6 +757,8 @@ class UefiIpmiSolTransport:
             raise UefiTransportError(err_msg, details=list(err_msg_lines[1:])) from selerr
 
         if len(ready_list) == 0:
+            if process.poll() is not None:
+                self._raise_session_ended(process=process)
             rtnval = b""
             return rtnval
 
@@ -770,154 +777,53 @@ class UefiIpmiSolTransport:
 
         if chunk is None:
             rtnval = b""
+        elif len(chunk) == 0:
+            # select() reported the pipe readable and the read returned
+            # nothing: end of file, ipmitool has gone away (MYT-579).
+            self._raise_session_ended(process=process)
+            rtnval = b""
         else:
             rtnval = bytes(chunk)
         return rtnval
 
-    # -----------------------------------------------------------------
-    # Internal: pyghmi backend
-    # -----------------------------------------------------------------
-
-    def _connect_pyghmi(self) -> None:
+    def _raise_session_ended(self, process: Any) -> None:
         """
-            Activate a SOL session using the ``pyghmi`` backend.  The
-            module is soft-imported so that callers of the default
-            subprocess backend do not need it installed.
+            Mark the transport disconnected and raise
+            :class:`ConnectionError` because the ``ipmitool`` session ended
+            (its stdout reached end of file or the process exited).
 
-            :raises: UefiTransportError
+            :param process: The ``ipmitool`` process.
+
+            :raises: ConnectionError
         """
+        exit_code: Optional[int] = None
+        stderr_text = ""
         try:
-            from pyghmi.ipmi.console import Console  # type: ignore[import-not-found]
-        except ImportError as imperr:
-            err_msg_lines = [
-                "The 'pyghmi' package is not available but use_pyghmi=True was requested.",
-                "HINT: pip install pyghmi",
-            ]
-            err_msg = os.linesep.join(err_msg_lines)
-            raise UefiTransportError(err_msg, details=list(err_msg_lines[1:])) from imperr
-
-        try:
-            console = Console(
-                bmc=self._credential.host,
-                userid=self._credential.username,
-                password=self._credential.password,
-                force=bool(self._evict_existing),
-                iohandler=self._pyghmi_iohandler,
-            )
-        except Exception as pyerr:
-            err_msg_lines = [
-                "Failed to activate SOL session via pyghmi.",
-                "HOST: {}".format(self._credential.host),
-                "ERROR: {!r}".format(pyerr),
-            ]
-            err_msg = os.linesep.join(err_msg_lines)
-            raise UefiTransportError(err_msg, details=list(err_msg_lines[1:])) from pyerr
-
-        self._pyghmi_console = console
-        return
-
-    def _pyghmi_iohandler(self, data: bytes) -> None:
-        """
-            Callback invoked by ``pyghmi`` when inbound SOL bytes are
-            observed.  Appends to the inbound buffer.
-
-            :param data: The inbound byte block.
-        """
-        if data is None:
-            return
-        if isinstance(data, (bytes, bytearray)):
-            self._pyghmi_rx_buffer.extend(data)
-        else:
-            # pyghmi on some versions yields str; coerce defensively.
-            encoded = str(data).encode("utf-8", errors="replace")
-            self._pyghmi_rx_buffer.extend(encoded)
-        return
-
-    def _disconnect_pyghmi(self) -> None:
-        """
-            Close the ``pyghmi`` console.  Never raises.
-        """
-        console = self._pyghmi_console
-        if console is None:
-            return
-
-        close_callable = getattr(console, "close", None)
-        if callable(close_callable):
+            exit_code = process.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            # The pipe closed but the process has not been reaped yet; the
+            # session is gone either way.
+            exit_code = None
+        if exit_code is not None and process.stderr is not None:
             try:
-                close_callable()
-            except Exception:
-                # disconnect must not raise.
-                pass
+                stderr_text = process.stderr.read().decode("utf-8", errors="replace")
+            except (OSError, ValueError):
+                # The stderr text only enriches the message below.
+                stderr_text = ""
 
-        self._pyghmi_console = None
-        self._pyghmi_rx_buffer.clear()
-        return
+        # Release the process handles (never raises), then report.
+        self._disconnect_ipmitool()
+        self._connected = False
+        self._session_start_ts = None
 
-    def _send_pyghmi(self, data: bytes) -> int:
-        """
-            Write ``data`` to the ``pyghmi`` console.
-
-            :param data: Bytes to write.
-
-            :returns: The number of bytes accepted.
-            :raises: UefiTransportError
-        """
-        console = self._pyghmi_console
-        if console is None:
-            err_msg_lines = [
-                "The 'pyghmi' console is not available for send.",
-                "HOST: {}".format(self._credential.host),
-            ]
-            err_msg = os.linesep.join(err_msg_lines)
-            raise UefiTransportError(err_msg, details=list(err_msg_lines[1:])) from None
-
-        write_callable = getattr(console, "write", None)
-        if not callable(write_callable):
-            err_msg_lines = [
-                "The 'pyghmi' console does not expose a 'write' method.",
-                "HOST: {}".format(self._credential.host),
-            ]
-            err_msg = os.linesep.join(err_msg_lines)
-            raise UefiTransportError(err_msg, details=list(err_msg_lines[1:])) from None
-
-        try:
-            write_callable(data)
-        except Exception as pyerr:
-            err_msg_lines = [
-                "Writing to the 'pyghmi' console failed.",
-                "HOST: {}".format(self._credential.host),
-                "BYTES_ATTEMPTED: {}".format(len(data)),
-            ]
-            err_msg = os.linesep.join(err_msg_lines)
-            raise UefiTransportError(err_msg, details=list(err_msg_lines[1:])) from pyerr
-
-        rtnval = len(data)
-        return rtnval
-
-    def _recv_pyghmi(self, max_bytes: int, timeout: float) -> bytes:
-        """
-            Drain up to ``max_bytes`` from the pyghmi inbound buffer.
-            Waits up to ``timeout`` seconds for bytes to arrive when
-            the buffer is empty.
-
-            :param max_bytes: Upper bound on returned bytes.
-            :param timeout: Seconds to wait on arrival.
-
-            :returns: The bytes observed; may be empty.
-        """
-        deadline = time.monotonic() + float(timeout)
-        while len(self._pyghmi_rx_buffer) == 0 and time.monotonic() < deadline:
-            time.sleep(0.05)
-
-        if len(self._pyghmi_rx_buffer) == 0:
-            rtnval = b""
-            return rtnval
-
-        available = min(len(self._pyghmi_rx_buffer), max_bytes)
-        head = bytes(self._pyghmi_rx_buffer[:available])
-        del self._pyghmi_rx_buffer[:available]
-        rtnval = head
-        return rtnval
+        err_msg_lines = [
+            "The 'ipmitool' SOL session ended (stdout reached end of file).",
+            "HOST: {}".format(self._credential.host),
+            "EXIT_CODE: {}".format(exit_code),
+            "STDERR: {}".format(stderr_text.strip()),
+        ]
+        err_msg = os.linesep.join(err_msg_lines)
+        raise ConnectionError(err_msg)
 
 
 __all__ = [

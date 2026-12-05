@@ -104,7 +104,10 @@ def _build_esrt_bytes(entries: List[EsrtEntry],
                       fw_resource_version: int = 1) -> bytes:
     """
         Build a well-formed ESRT byte buffer suitable for feeding to
-        :meth:`EsrtTable.from_bytes`.
+        :meth:`EsrtTable.from_bytes`.  Layout per UEFI 2.10 sec. 23.4: a
+        16-byte header (FwResourceCount UINT32, FwResourceCountMax UINT32,
+        FwResourceVersion UINT64) followed directly by 40-byte
+        EFI_SYSTEM_RESOURCE_ENTRY records.
 
         :param entries: Pre-built :class:`EsrtEntry` values.
         :param fw_resource_count_max: Value to write into the
@@ -116,8 +119,7 @@ def _build_esrt_bytes(entries: List[EsrtEntry],
     """
     count = len(entries)
     header = struct.pack(
-        "<IIQ16s", count, fw_resource_count_max, fw_resource_version,
-        b"\x00" * 16,
+        "<IIQ", count, fw_resource_count_max, fw_resource_version,
     )
     body = bytearray()
     for entry in entries:
@@ -370,8 +372,8 @@ def test_esrt_parser_tests_round_trip_multiple_entries() -> None:
 
 def test_esrt_parser_tests_short_header_raises() -> None:
     """
-        A buffer shorter than the 32-byte header raises
-        :class:`UefiError`.
+        A buffer shorter than the 16-byte header (UEFI 2.10 sec. 23.4)
+        raises :class:`UefiError`.
     """
     short = b"\x00" * 8
     with testbase.raises(UefiError):
@@ -381,9 +383,10 @@ def test_esrt_parser_tests_short_header_raises() -> None:
 def test_esrt_parser_tests_bad_version_raises() -> None:
     """
         A header with the wrong FwResourceVersion raises
-        :class:`UefiError`.
+        :class:`UefiError` (UEFI 2.10 sec. 23.4: ESRT_FIRMWARE_RESOURCE_VERSION
+        is 1).
     """
-    bad = struct.pack("<IIQ16s", 0, 0, 99, b"\x00" * 16)
+    bad = struct.pack("<IIQ", 0, 0, 99)
     with testbase.raises(UefiError):
         EsrtTable.from_bytes(buf=bad)
     return
@@ -391,9 +394,10 @@ def test_esrt_parser_tests_bad_version_raises() -> None:
 def test_esrt_parser_tests_entries_body_short_raises() -> None:
     """
         A header that declares more entries than the body contains
-        raises :class:`UefiError`.
+        raises :class:`UefiError` (UEFI 2.10 sec. 23.4: 16-byte header
+        plus FwResourceCount 40-byte entries).
     """
-    truncated = struct.pack("<IIQ16s", 2, 2, 1, b"\x00" * 16)
+    truncated = struct.pack("<IIQ", 2, 2, 1)
     # Append one partial entry rather than two full.
     truncated = truncated + b"\x00" * 16
     with testbase.raises(UefiError):
@@ -723,42 +727,37 @@ def _hex_dump(blob: bytes) -> str:
     path and the unsupported-transport error path.
 """
 
-def test_read_esrt_ssh_host_happy_path() -> None:
+def test_read_esrt_unsupported_on_ssh_host() -> None:
     """
-        When the fake agent returns canned hex for the ESRT sysfs
-        file, :meth:`SystemTables.read_esrt` returns a parsed
-        :class:`EsrtTable`.
+        MYT-584 / D32: Linux exports the ESRT only as per-entry attribute
+        files (Documentation/ABI/testing/sysfs-firmware-efi-esrt); there is
+        no raw /sys/firmware/efi/esrt/table, so the reader raises "not
+        supported" without issuing a command.
     """
-    entry = EsrtEntry(
-        fw_class=uuid.UUID("12345678-1234-5678-1234-567812345678"),
-        fw_type=2, fw_version=1,
-        lowest_supported_version=1, capsule_flags=0,
-        last_attempt_version=1, last_attempt_status=0,
-    )
-    esrt_bytes = _build_esrt_bytes(entries=[entry])
-    canned_hex = _hex_dump(blob=esrt_bytes)
-
-    def responder(command: str,
-                  aspects: Optional[UefiCmdAspects]) -> Tuple[int, str, str]:
-        """
-            Return the canned hex-dump for the ESRT path.
-        """
-        if "/sys/firmware/efi/esrt/table" in command:
-            rtnval = (0, canned_hex, "")
-            return rtnval
-        rtnval = (1, "", "unknown path")
-        return rtnval
-
-    fake = _FakeUefiAgent(
-        transport_kind="ssh-host", responder=responder,
-    )
+    fake = _FakeUefiAgent(transport_kind="ssh-host")
     tables = SystemTables(agent=fake, aspects=DEFAULT_CMD_ASPECTS)
 
-    decoded = tables.read_esrt()
+    with testbase.raises(UefiError) as caught:
+        tables.read_esrt()
 
-    testbase.assert_equal(decoded.fw_resource_count, 1)
-    testbase.assert_equal(decoded.entries[0].fw_class, entry.fw_class)
-    testbase.assert_equal(len(fake.calls), 1)
+    testbase.assert_true("not supported" in str(caught.exception))
+    testbase.assert_equal(len(fake.calls), 0)
+    return
+
+def test_esrt_entries_follow_the_16_byte_header() -> None:
+    """
+        MYT-071 / D32: UEFI 2.10 sec. 23.4 - the first
+        EFI_SYSTEM_RESOURCE_ENTRY starts at offset 0x10.
+    """
+    fw_class = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    raw = (struct.pack("<IIQ", 1, 1, 1) + guid_to_bytes(fw_class)
+           + struct.pack("<IIIIII", 2, 7, 1, 0, 7, 0))
+    testbase.assert_equal(len(raw), 0x10 + 0x28)
+
+    decoded = EsrtTable.from_bytes(buf=raw)
+
+    testbase.assert_equal(decoded.entries[0].fw_class, fw_class)
+    testbase.assert_equal(decoded.entries[0].fw_version, 7)
     return
 
 def test_read_smbios_ssh_host_happy_path() -> None:
@@ -803,73 +802,57 @@ def test_read_smbios_ssh_host_happy_path() -> None:
     testbase.assert_equal(decoded.version_minor, 0)
     return
 
-def test_read_acpi_rsdp_ssh_host_happy_path() -> None:
+def test_read_acpi_rsdp_unsupported_on_ssh_host() -> None:
     """
-        :meth:`SystemTables.read_acpi_rsdp` decodes the canned hex
-        dump of the RSDP file into an :class:`AcpiRsdp` instance.
+        MYT-584 / D20: Linux does not export the RSDP in sysfs
+        (/sys/firmware/acpi/tables holds the SDTs); the reader raises
+        "not supported" without issuing a command.
     """
-    rsdp_bytes = _build_acpi_rsdp_v2(revision=2)
-    canned_hex = _hex_dump(blob=rsdp_bytes)
-
-    def responder(command: str,
-                  aspects: Optional[UefiCmdAspects]) -> Tuple[int, str, str]:
-        """
-            Return the canned RSDP payload.
-        """
-        if "/sys/firmware/acpi/tables/RSDP" in command:
-            rtnval = (0, canned_hex, "")
-            return rtnval
-        rtnval = (1, "", "unknown path")
-        return rtnval
-
-    fake = _FakeUefiAgent(
-        transport_kind="ssh-host", responder=responder,
-    )
+    fake = _FakeUefiAgent(transport_kind="ssh-host")
     tables = SystemTables(agent=fake, aspects=DEFAULT_CMD_ASPECTS)
 
-    decoded = tables.read_acpi_rsdp()
+    with testbase.raises(UefiError) as caught:
+        tables.read_acpi_rsdp()
 
-    testbase.assert_equal(decoded.signature, ACPI_RSDP_SIGNATURE)
-    testbase.assert_equal(decoded.revision, 2)
-    testbase.assert_equal(decoded.rsdt_address, 0xDEADBEEF)
-    testbase.assert_equal(decoded.xsdt_address, 0x00000000_CAFEBABE)
+    testbase.assert_true("not supported" in str(caught.exception))
+    testbase.assert_true("RSDP" in str(caught.exception))
+    testbase.assert_equal(len(fake.calls), 0)
     return
 
-def test_read_memory_attributes_table_ssh_host_happy_path() -> None:
+def test_read_memory_attributes_table_unsupported_on_ssh_host() -> None:
     """
-        :meth:`SystemTables.read_memory_attributes_table` decodes a
-        canned MAT payload into a :class:`MemoryAttributesTable`.
+        MYT-584 / D20: Linux does not export the MAT in sysfs; the reader
+        raises "not supported" without issuing a command.
     """
-    entry = MemoryAttributesEntry(
-        memory_type=3,
-        physical_start=0x0000_0000_1000_0000,
-        virtual_start=0x0000_0000_1000_0000,
-        number_of_pages=0x0010,
-        attribute=0x0000_0000_0000_2000,
-    )
-    mat_bytes = _build_memory_attributes_bytes(entries=[entry])
-    canned_hex = _hex_dump(blob=mat_bytes)
-
-    def responder(command: str,
-                  aspects: Optional[UefiCmdAspects]) -> Tuple[int, str, str]:
-        """
-            Return the canned MAT payload.
-        """
-        if "MemoryAttributesTable" in command:
-            rtnval = (0, canned_hex, "")
-            return rtnval
-        rtnval = (1, "", "unknown path")
-        return rtnval
-
-    fake = _FakeUefiAgent(
-        transport_kind="ssh-host", responder=responder,
-    )
+    fake = _FakeUefiAgent(transport_kind="ssh-host")
     tables = SystemTables(agent=fake, aspects=DEFAULT_CMD_ASPECTS)
 
-    decoded = tables.read_memory_attributes_table()
+    with testbase.raises(UefiError) as caught:
+        tables.read_memory_attributes_table()
 
-    testbase.assert_equal(decoded.version, 1)
-    testbase.assert_equal(decoded.number_of_entries, 1)
+    testbase.assert_true("not supported" in str(caught.exception))
+    testbase.assert_equal(len(fake.calls), 0)
+    return
+
+def test_memory_attributes_table_version_2_parses() -> None:
+    """
+        MYT-584: UEFI 2.10 sec. 4.6.4 MAT "Present version is 0x00000002"
+        (Reserved became Flags); version 2 was rejected.
+    """
+    entry = MemoryAttributesEntry(
+        memory_type=5,
+        physical_start=0x0000_0000_7F00_0000,
+        virtual_start=0,
+        number_of_pages=0x0004,
+        attribute=0x0000_0000_0002_0000,
+    )
+    v1 = _build_memory_attributes_bytes(entries=[entry])
+    v2 = struct.pack("<I", 2) + v1[4:12] + struct.pack("<I", 1) + v1[16:]
+
+    decoded = MemoryAttributesTable.from_bytes(buf=v2)
+
+    testbase.assert_equal(decoded.version, 2)
+    testbase.assert_equal(decoded.flags, 1)
     testbase.assert_equal(decoded.entries[0].attribute, entry.attribute)
     return
 
@@ -941,7 +924,9 @@ def test_unknown_transport_kind_raises() -> None:
 def test_ssh_host_nonzero_status_raises() -> None:
     """
         When the agent returns a non-zero status the facade raises
-        :class:`UefiError` with the command and status populated.
+        :class:`UefiError` with the command and status populated.  (Uses
+        the SMBIOS sysfs read: since D32 / MYT-584 the ESRT is not read on
+        ssh-host.)
     """
     def responder(command: str,
                   aspects: Optional[UefiCmdAspects]) -> Tuple[int, str, str]:
@@ -957,9 +942,41 @@ def test_ssh_host_nonzero_status_raises() -> None:
     tables = SystemTables(agent=fake, aspects=DEFAULT_CMD_ASPECTS)
 
     with testbase.raises(UefiError) as caught:
-        tables.read_esrt()
+        tables.read_smbios()
 
     message = str(caught.exception)
     testbase.assert_true("STATUS:" in message)
     testbase.assert_true("xxd" in message)
+    return
+
+
+# ---------------------------------------------------------------------------
+# MYT-868: SMBIOS 3.x maximum size is an upper bound
+# ---------------------------------------------------------------------------
+
+def test_smbios3_max_size_larger_than_table() -> None:
+    """
+        MYT-868: DSP0134 sec. 5.2.2 - the 64-bit entry point's structure
+        table maximum size bounds the table; a shorter table that ends in
+        a type 127 structure is valid.
+    """
+    entry_point = b"_SM3_" + bytes([0, 24, 3, 4, 0, 1, 0]) + struct.pack("<IQ", 4096, 0)
+    end_of_table = bytes([127, 4, 0xFF, 0xFF, 0, 0])
+
+    table = SmbiosTable.from_bytes(buf=entry_point + end_of_table)
+
+    testbase.assert_equal(len(table.structures), 1)
+    testbase.assert_equal(table.structures[0].structure_type, 127)
+    return
+
+def test_smbios3_without_end_of_table_raises() -> None:
+    """
+        MYT-868: a 3.x table cut short before the type 127 structure is
+        still an error.
+    """
+    entry_point = b"_SM3_" + bytes([0, 24, 3, 4, 0, 1, 0]) + struct.pack("<IQ", 4096, 0)
+    bios_info = bytes([0, 4, 0, 0, 0, 0])
+
+    with testbase.raises(UefiError):
+        SmbiosTable.from_bytes(buf=entry_point + bios_info)
     return

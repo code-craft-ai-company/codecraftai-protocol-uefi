@@ -23,7 +23,7 @@ import os
 import re
 import time
 
-from typing import List, Optional
+from typing import Any, List, Optional, Tuple
 from unittest import mock
 
 import serial
@@ -861,4 +861,91 @@ def test_accepted_newline_modes_set() -> None:
     testbase.assert_true(NEWLINE_MODE_CRLF_TO_LF in ACCEPTED_NEWLINE_MODES)
     testbase.assert_true(NEWLINE_MODE_CR_TO_LF in ACCEPTED_NEWLINE_MODES)
     testbase.assert_true(NEWLINE_MODE_NONE in ACCEPTED_NEWLINE_MODES)
+    return
+
+
+# ---------------------------------------------------------------------------
+# MYT-394: socket end of file, liveness probe, connect timeout
+# ---------------------------------------------------------------------------
+
+def _loopback_socket_transport() -> Tuple[UefiSerialTransport, Any, Any]:
+    """
+        Wire a transport to one end of a loopback TCP pair.  The listener
+        is bound to 127.0.0.1 only and closed as soon as the pair exists.
+    """
+    import socket as _socket
+
+    cred = UefiSerialCredential(device="socket://console.invalid:7001")
+    transport = UefiSerialTransport(credential=cred)
+    listener = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    ours = _socket.create_connection(listener.getsockname(), timeout=5)
+    peer, _ = listener.accept()
+    listener.close()
+    transport._socket = ours  # type: ignore[attr-defined]
+    transport._connected = True  # type: ignore[attr-defined]
+    rtnval = (transport, ours, peer)
+    return rtnval
+
+def test_socket_peer_close_raises_connection_error() -> None:
+    """
+        MYT-394: recv() returning b"" is end of file; recv_until raises
+        ConnectionError at once instead of spinning to its timeout.
+    """
+    transport, ours, peer = _loopback_socket_transport()
+    peer.sendall(b"partial output")
+    peer.close()
+    try:
+        begin = time.monotonic()
+        with testbase.raises(ConnectionError):
+            transport.recv_until(pattern=b"Shell> ", timeout=5.0)
+        testbase.assert_lessthan(time.monotonic() - begin, 2.0)
+        testbase.assert_false(transport.connected)
+    finally:
+        ours.close()
+    return
+
+def test_socket_liveness_probe_sees_peer_close() -> None:
+    """
+        MYT-394: send(b"") succeeds on a TCP socket whose peer closed; the
+        probe peeks instead.
+    """
+    transport, ours, peer = _loopback_socket_transport()
+    try:
+        testbase.assert_true(transport._probe_liveness())  # type: ignore[attr-defined]
+        peer.sendall(b"x")
+        time.sleep(0.05)
+        # Pending data is not a failure and is not consumed by the probe.
+        testbase.assert_true(transport._probe_liveness())  # type: ignore[attr-defined]
+        testbase.assert_equal(transport.recv(max_bytes=1, timeout=1.0), b"x")
+        peer.close()
+        time.sleep(0.05)
+        testbase.assert_false(transport._probe_liveness())  # type: ignore[attr-defined]
+    finally:
+        ours.close()
+    return
+
+def test_socket_connect_passes_connection_timeout() -> None:
+    """
+        MYT-394: socket.create_connection receives the aspects'
+        connection_timeout.
+    """
+    from unittest import mock as _mock
+
+    cred = UefiSerialCredential(device="socket://console.invalid:7001")
+    transport = UefiSerialTransport(credential=cred)
+    captured: List[Any] = []
+
+    def _fake_create_connection(address: Any, timeout: Any = None) -> Any:
+        captured.append(timeout)
+        rtnval = _mock.MagicMock()
+        return rtnval
+
+    with _mock.patch("ccai.protocols.uefi.uefiserialtransport.socket.create_connection",
+                     side_effect=_fake_create_connection):
+        transport.connect(aspects=UefiCmdAspects(connection_timeout=7))
+    transport._socket = None  # type: ignore[attr-defined]
+    transport._connected = False  # type: ignore[attr-defined]
+    testbase.assert_equal(captured, [7.0])
     return

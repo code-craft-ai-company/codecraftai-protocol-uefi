@@ -397,13 +397,24 @@ class GptPartitionEntry:
         partition_type_guid = guid_from_bytes(type_guid_bytes)
         unique_partition_guid = guid_from_bytes(unique_guid_bytes)
 
+        # PartitionName is a NUL-terminated CHAR16[36] (UEFI 2.10 sec.
+        # 5.3.3); bytes after the terminator are not required to be zero
+        # or valid UCS-2, so cut at the first 0x0000 code unit first.
         name_bytes = buffer[56:56 + GPT_PARTITION_NAME_LENGTH]
-        decoded_name = ucs2_decode(name_bytes)
-        null_index = decoded_name.find("\x00")
-        if null_index >= 0:
-            partition_name = decoded_name[:null_index]
-        else:
-            partition_name = decoded_name
+        name_length = len(name_bytes)
+        for unit_offset in range(0, len(name_bytes) - 1, 2):
+            if name_bytes[unit_offset] == 0 and name_bytes[unit_offset + 1] == 0:
+                name_length = unit_offset
+                break
+        try:
+            partition_name = ucs2_decode(name_bytes[:name_length])
+        except UnicodeDecodeError as derr:
+            err_msg_lines = [
+                "GptPartitionEntry.from_bytes: PartitionName is not valid UCS-2.",
+                "NAME_BYTES: {}".format(name_bytes[:name_length].hex()),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiError(err_msg) from derr
 
         rtnval = cls(
             partition_type_guid=partition_type_guid,

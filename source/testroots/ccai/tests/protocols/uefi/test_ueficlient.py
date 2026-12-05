@@ -25,9 +25,11 @@ __credits__ = []
 from ccai import testbase
 
 import functools
+import json
+import re
 from unittest.mock import patch
 
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from ccai.errors.exceptions import AbstractMethodError, SemanticError
 
@@ -85,19 +87,25 @@ class _RecordedChannel:
         rtnval = len(data)
         return rtnval
 
-    def recv_until(self, pattern: bytes, timeout: Optional[float] = None) -> bytes:
+    def recv_until(self, pattern: "Union[bytes, re.Pattern[bytes]]", timeout: Optional[float] = None) -> bytes:
         """
             Record the call and return the next primed response (or raise
             the next primed exception).
 
-            :param pattern: The prompt pattern passed by the client.
+            :param pattern: The prompt pattern passed by the client (the
+                            compiled prompt regex for the shell client;
+                            its source bytes are recorded).
             :param timeout: The timeout passed by the client.
 
             :returns: The next primed response bytes.
             :raises: Any exception primed via
                      ``recv_until_exceptions``.
         """
-        self.recv_until_calls.append((bytes(pattern), timeout))
+        if isinstance(pattern, re.Pattern):
+            recorded_pattern = pattern.pattern
+        else:
+            recorded_pattern = bytes(pattern)
+        self.recv_until_calls.append((recorded_pattern, timeout))
 
         if len(self.recv_until_exceptions) > 0:
             next_exc = self.recv_until_exceptions.pop(0)
@@ -162,6 +170,7 @@ def _with_stub_channels(test):
     return wrapper
 
 
+from ccai.protocols.uefi.uefiserialtransport import _find_match_end
 from ccai.protocols.uefi.ueficlient import (
     SHELL_LINE_TERMINATOR,
     SHELL_STATUS_PROBE,
@@ -230,6 +239,8 @@ class _StubRedfishTransport:
         """
         self.connected_flag = True
         self.disconnect_count = 0
+        self.requests: List[Tuple[str, str, Optional[Dict[str, Any]]]] = []
+        self.responses: Dict[Tuple[str, str], Tuple[int, Dict[str, Any]]] = {}
         return
 
     @property
@@ -252,6 +263,16 @@ class _StubRedfishTransport:
 
     def recv(self, max_bytes: int, timeout: float) -> bytes:
         rtnval = b""
+        return rtnval
+
+    def request(self, method: str, path: str, body: Optional[Dict[str, Any]] = None,
+                      aspects: Optional[UefiCmdAspects] = None) -> Tuple[int, Dict[str, Any]]:
+        """
+            Record the request and return the primed ``(status, body)`` for
+            ``(method, path)``, or ``(404, {})``.
+        """
+        self.requests.append((method, path, body))
+        rtnval = self.responses.get((method, path), (404, {}))
         return rtnval
 
 
@@ -758,19 +779,82 @@ def test_uefi_redfish_client_open_channel_returns_redfish_channel() -> None:
     return
 
 @_with_stub_channels
-def test_uefi_redfish_client_execute_always_raises_semantic_error() -> None:
+def test_uefi_redfish_client_execute_dispatches_verb_line() -> None:
     """
-        :meth:`UefiRedfishClient.execute` must raise
-        :class:`SemanticError` — Redfish is not command-oriented.
+        MYT-068 (D20): :meth:`UefiRedfishClient.execute` dispatches a
+        ``VERB path [json-body]`` line and returns the HTTP status and the
+        JSON body.
+    """
+    transport = _StubRedfishTransport()
+    transport.responses[("PATCH", "/redfish/v1/Systems/1")] = (200, {"Id": "1"})
+    client = UefiRedfishClient(transport=transport, aspects=DEFAULT_CMD_ASPECTS)
+
+    status, stdout, stderr = client.execute(
+        command='PATCH /redfish/v1/Systems/1 {"Boot": {"BootSourceOverrideTarget": "BiosSetup"}}',
+    )
+
+    testbase.assert_equal(status, 200)
+    testbase.assert_equal(json.loads(stdout), {"Id": "1"})
+    testbase.assert_equal(stderr, "")
+    testbase.assert_equal(
+        transport.requests,
+        [("PATCH", "/redfish/v1/Systems/1", {"Boot": {"BootSourceOverrideTarget": "BiosSetup"}})],
+    )
+
+    return
+
+@_with_stub_channels
+def test_uefi_redfish_client_execute_reports_http_error_status() -> None:
+    """
+        A final non-success HTTP status is the command status, so the
+        action-pattern engine can compare it with ``exp_status``.
+    """
+    transport = _StubRedfishTransport()
+    client = UefiRedfishClient(transport=transport, aspects=DEFAULT_CMD_ASPECTS)
+
+    status, _, _ = client.execute(command="GET /redfish/v1/Nope")
+
+    testbase.assert_equal(status, 404)
+
+    return
+
+@_with_stub_channels
+def test_uefi_redfish_client_execute_resolves_system_id_token() -> None:
+    """
+        ``{system_id}`` resolves to the single member of the Systems
+        collection.
+    """
+    transport = _StubRedfishTransport()
+    transport.responses[("GET", "/redfish/v1/Systems")] = (
+        200, {"Members": [{"@odata.id": "/redfish/v1/Systems/System.Embedded.1"}]},
+    )
+    transport.responses[("POST", "/redfish/v1/Systems/System.Embedded.1/Actions/ComputerSystem.Reset")] = (204, {})
+    client = UefiRedfishClient(transport=transport, aspects=DEFAULT_CMD_ASPECTS)
+
+    status, _, _ = client.execute(
+        command='POST /redfish/v1/Systems/{system_id}/Actions/ComputerSystem.Reset {"ResetType": "ForceRestart"}',
+    )
+
+    testbase.assert_equal(status, 204)
+    testbase.assert_equal(transport.requests[-1][1], "/redfish/v1/Systems/System.Embedded.1/Actions/ComputerSystem.Reset")
+
+    return
+
+@_with_stub_channels
+def test_uefi_redfish_client_execute_rejects_a_non_verb_line() -> None:
+    """
+        A command that is not a Redfish verb line is API misuse and raises
+        :class:`SemanticError` before any request is issued.
     """
     transport = _StubRedfishTransport()
     client = UefiRedfishClient(transport=transport, aspects=DEFAULT_CMD_ASPECTS)
 
     with testbase.raises(SemanticError) as ctx:
-        client.execute(command="GET /redfish/v1/")
+        client.execute(command="echo Hello")
 
     rendered = str(ctx.exception)
     testbase.assert_true("UefiRedfishClient" in rendered)
+    testbase.assert_equal(transport.requests, [])
 
     return
 
@@ -916,4 +1000,63 @@ def test_close_delegates_to_transport_disconnect() -> None:
     client.close()
     testbase.assert_equal(transport.disconnect_count, 1)
 
+    return
+
+
+# ----------------------------------------------------------------------
+# Prompt matching against the real serial matcher (MYT-067)
+# ----------------------------------------------------------------------
+
+class _LiteralMatchingTransport:
+    """
+        Serial-like transport stand-in: every ``send`` queues a canned
+        shell response; ``recv_until`` searches the buffer with the real
+        serial transport matcher (a bytes pattern is a literal there).
+    """
+
+    def __init__(self, prompt: bytes) -> None:
+        self.connected = True
+        self._prompt = prompt
+        self._buffer = bytearray()
+        return
+
+    def send(self, data: bytes) -> int:
+        line = bytes(data).rstrip(b"\r\n")
+        if line.startswith(b"echo EXIT_STATUS"):
+            self._buffer.extend(line + b"\r\nEXIT_STATUS:0x0\r\n" + self._prompt)
+        else:
+            self._buffer.extend(line + b"\r\nUEFI Interactive Shell v2.2\r\n" + self._prompt)
+        rtnval = len(data)
+        return rtnval
+
+    def recv_until(self, pattern: Any, timeout: float) -> bytes:
+        end = _find_match_end(buffer=self._buffer, needle=pattern)
+        if end is None:
+            raise TimeoutError("prompt {!r} never matched".format(pattern))
+        rtnval = bytes(self._buffer[:end])
+        del self._buffer[:end]
+        return rtnval
+
+
+def test_default_prompt_pattern_matches_real_shell_prompt() -> None:
+    """
+        MYT-067: the default regex prompt pattern used to be handed to the
+        transport as a literal and never matched ``Shell> ``.
+    """
+    client = UefiShellClient(transport=_LiteralMatchingTransport(prompt=b"Shell> "))
+    status, stdout, _ = client.execute(command="ver")
+    testbase.assert_equal(status, 0)
+    testbase.assert_true("UEFI Interactive Shell" in stdout)
+    testbase.assert_false("Shell>" in stdout.replace("UEFI Interactive Shell", ""))
+    return
+
+
+def test_default_prompt_pattern_matches_mapped_file_system_prompt() -> None:
+    """
+        MYT-067: the default prompt pattern also matches ``FS0:\\> ``.
+    """
+    client = UefiShellClient(transport=_LiteralMatchingTransport(prompt=b"FS0:\\> "))
+    status, stdout, _ = client.execute(command="ver")
+    testbase.assert_equal(status, 0)
+    testbase.assert_false("FS0:" in stdout)
     return

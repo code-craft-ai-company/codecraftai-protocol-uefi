@@ -25,10 +25,12 @@ __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
 
+import json
 import logging
 import os
+import re
 
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from ccai.errors.exceptions import AbstractMethodError, SemanticError
 
@@ -36,8 +38,10 @@ from ccai.protocols.uefi.uefiaspects import (
     ActionPattern,
     DEFAULT_CMD_ASPECTS,
     UefiCmdAspects,
+    compile_prompt_pattern,
     resolve_aspects,
 )
+from ccai.protocols.uefi.uefiexceptions import UefiTransportError
 from ccai.protocols.uefi.uefiinterfaces import IUefiTransport
 from ccai.protocols.uefi.uefilogging import (
     UEFI_TRANSPORT_CHANNEL,
@@ -333,7 +337,11 @@ class UefiShellClient(UefiClient):
         self._validate_action_pattern(aspects=effective)
 
         encoding = effective.response_encoding
-        prompt = effective.prompt_pattern
+        # The prompt pattern is a regular expression (see
+        # UefiCmdAspects.prompt_pattern).  The transports treat a bytes
+        # pattern as a literal, so compile it once here and hand the compiled
+        # pattern to every read of this issuance.
+        prompt = compile_prompt_pattern(pattern=effective.prompt_pattern)
         timeout = effective.inactivity_timeout
 
         channel = UefiShellChannel(transport=self._transport, aspects=effective)
@@ -384,7 +392,7 @@ class UefiShellClient(UefiClient):
         return rtnval
 
     def _strip_echo_and_prompt(self, response: str, command: str,
-                                     prompt_pattern: bytes) -> str:
+                                     prompt_pattern: "re.Pattern[bytes]") -> str:
         """
             Best-effort normalization of a captured shell response.
             Removes the leading command echo (if present) and the trailing
@@ -393,8 +401,8 @@ class UefiShellClient(UefiClient):
             :param response: Decoded response including any command echo
                              and the trailing shell prompt.
             :param command: The command string that was dispatched.
-            :param prompt_pattern: The raw prompt-pattern bytes (used
-                                   purely for length-based trimming).
+            :param prompt_pattern: The compiled prompt pattern; the trailing
+                                   line is dropped when it matches it.
 
             :returns: The trimmed stdout text.
         """
@@ -411,12 +419,8 @@ class UefiShellClient(UefiClient):
             last_newline = working.rfind("\n")
             if last_newline >= 0:
                 tail = working[last_newline + 1:]
-                try:
-                    decoded_prompt = prompt_pattern.decode("ascii", errors="replace")
-                except AttributeError:
-                    decoded_prompt = ""
-
-                if len(tail) > 0 and len(decoded_prompt) > 0:
+                tail_bytes = tail.encode("utf-8", errors="replace")
+                if len(tail) > 0 and prompt_pattern.search(tail_bytes) is not None:
                     working = working[:last_newline + 1]
 
         rtnval = working
@@ -478,13 +482,21 @@ class UefiRedfishClient(UefiClient):
     """
         Concrete :class:`UefiClient` for the Redfish HTTP transport.
 
-        Redfish is not a command-oriented transport — callers do not
-        send shell command strings; they dispatch HTTP verbs against
-        well-known resource paths.  Accordingly, :meth:`execute` on this
-        subclass raises :class:`SemanticError` to loudly signal misuse.
-        Callers must obtain a :class:`UefiRedfishChannel` via
-        :meth:`open_channel` and use its HTTP surface
-        (``get`` / ``post`` / ``patch`` / ``delete``) directly.
+        Redfish is not a shell, so :meth:`execute` accepts a Redfish
+        *verb line* instead of a shell command::
+
+            VERB path [json-body]
+
+        ``VERB`` is one of ``GET``, ``POST``, ``PATCH`` or ``DELETE``,
+        ``path`` is a server-relative resource path (or a full URL) and the
+        optional ``json-body`` is a JSON object.  The literal token
+        ``{system_id}`` in ``path`` is replaced by the id of the single
+        member of ``/redfish/v1/Systems``.  The returned status is the HTTP
+        status code of the final response and stdout is the JSON response
+        body.
+
+        Callers that need the full HTTP surface can still obtain a
+        :class:`UefiRedfishChannel` via :meth:`open_channel`.
     """
 
     supported_action_patterns: Tuple[ActionPattern, ...] = (
@@ -509,26 +521,145 @@ class UefiRedfishClient(UefiClient):
     def execute(self, command: str,
                       aspects: Optional[UefiCmdAspects] = None) -> Tuple[int, str, str]:
         """
-            Always raises :class:`SemanticError`.  Redfish is not a
-            command-oriented transport; callers must drive it via the
-            HTTP surface on :class:`UefiRedfishChannel`.
+            Dispatch one Redfish verb line (``VERB path [json-body]``).
 
-            :param command: Ignored.
-            :param aspects: Ignored.
+            :param command: The verb line.
+            :param aspects: Optional per-call :class:`UefiCmdAspects`.
 
-            :returns: Never returns.
-            :raises: SemanticError
+            :returns: ``(http_status, json_body_text, "")``.
+            :raises: SemanticError, ConnectionError, TimeoutError,
+                     UefiTransportError
         """
+        effective = self._resolve_aspects(aspects=aspects)
+        self._validate_action_pattern(aspects=effective)
+
+        verb, path, body = parse_redfish_verb_line(command=command)
+
+        if REDFISH_SYSTEM_ID_TOKEN in path:
+            system_id = self._resolve_system_id(aspects=effective)
+            path = path.replace(REDFISH_SYSTEM_ID_TOKEN, system_id)
+
+        status, response_body = self._transport.request(
+            method=verb, path=path, body=body, aspects=effective,
+        )
+
+        stdout_text = json.dumps(response_body, sort_keys=True)
+
+        rtnval = (status, stdout_text, "")
+        return rtnval
+
+    def upload(self, path: str, file_obj: Any,
+                     update_parameters: Optional[Dict[str, Any]] = None,
+                     aspects: Optional[UefiCmdAspects] = None) -> Dict[str, Any]:
+        """
+            Multipart HTTP push (``UpdateParameters`` + ``UpdateFile``)
+            through :meth:`UefiRedfishTransport.upload`.
+
+            :param path: The UpdateService ``MultipartHttpPushUri``.
+            :param file_obj: Binary file-like object holding the image.
+            :param update_parameters: The ``UpdateParameters`` JSON object.
+            :param aspects: Optional per-call :class:`UefiCmdAspects`.
+
+            :returns: The JSON response body.
+            :raises: SemanticError, ConnectionError, TimeoutError,
+                     UefiTransportError
+        """
+        effective = self._resolve_aspects(aspects=aspects)
+        rtnval = self._transport.upload(path=path, file_obj=file_obj, aspects=effective,
+                                        update_parameters=update_parameters)
+        return rtnval
+
+    def _resolve_system_id(self, aspects: UefiCmdAspects) -> str:
+        """
+            Resolve the ``{system_id}`` token from the members of the
+            ``/redfish/v1/Systems`` collection.  Exactly one member is
+            required; a BMC managing several systems cannot be resolved
+            without the caller naming the system in the path.
+
+            :param aspects: The effective :class:`UefiCmdAspects`.
+
+            :returns: The system id (last segment of the member's
+                      ``@odata.id``).
+            :raises: UefiTransportError
+        """
+        status, collection = self._transport.request(
+            method="GET", path=REDFISH_SYSTEMS_COLLECTION_PATH, body=None, aspects=aspects,
+        )
+
+        members = collection.get("Members", []) if isinstance(collection, dict) else []
+        member_ids = []
+        for member in members:
+            if isinstance(member, dict) and isinstance(member.get("@odata.id"), str):
+                member_ids.append(member["@odata.id"])
+
+        if status < 200 or status >= 300 or len(member_ids) != 1:
+            err_msg_lines = [
+                "UefiRedfishClient: cannot resolve '{}' from the Systems collection.".format(
+                    REDFISH_SYSTEM_ID_TOKEN),
+                "PATH: {}".format(REDFISH_SYSTEMS_COLLECTION_PATH),
+                "STATUS: {}".format(status),
+                "MEMBERS: {!r}".format(member_ids),
+                "HINT: exactly one system is required; otherwise name the system in the path.",
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise UefiTransportError(err_msg) from None
+
+        rtnval = member_ids[0].rstrip("/").rsplit("/", 1)[-1]
+        return rtnval
+
+
+REDFISH_VERBS: Tuple[str, ...] = ("GET", "POST", "PATCH", "DELETE")
+REDFISH_SYSTEM_ID_TOKEN: str = "{system_id}"
+REDFISH_SYSTEMS_COLLECTION_PATH: str = "/redfish/v1/Systems"
+
+
+def parse_redfish_verb_line(command: str) -> Tuple[str, str, Optional[Dict[str, Any]]]:
+    """
+        Parse a Redfish verb line ``VERB path [json-body]``.
+
+        :param command: The verb line.
+
+        :returns: ``(verb, path, body)``; ``body`` is ``None`` when absent.
+        :raises: SemanticError
+    """
+    parts = command.strip().split(None, 2) if isinstance(command, str) else []
+
+    verb = parts[0].upper() if len(parts) > 0 else ""
+    path = parts[1] if len(parts) > 1 else ""
+    valid_path = path.startswith("/") or path.startswith("http://") or path.startswith("https://")
+
+    if verb not in REDFISH_VERBS or not valid_path:
         err_msg_lines = [
-            "UefiRedfishClient.execute is not supported.",
-            "REASON: Redfish is not a command-oriented transport; no shell",
-            "        semantics apply.  Callers MUST obtain a channel via",
-            "        UefiRedfishClient.open_channel() and drive the HTTP",
-            "        surface (get/post/patch/delete) directly.",
+            "UefiRedfishClient: the command is not a Redfish verb line.",
+            "EXPECTED: VERB path [json-body] with VERB in {}".format(", ".join(REDFISH_VERBS)),
             "COMMAND: {!r}".format(command),
         ]
         err_msg = os.linesep.join(err_msg_lines)
         raise SemanticError(err_msg) from None
+
+    body: Optional[Dict[str, Any]] = None
+    if len(parts) > 2:
+        try:
+            body = json.loads(parts[2])
+        except ValueError as verr:
+            err_msg_lines = [
+                "UefiRedfishClient: the verb-line body is not valid JSON.",
+                "COMMAND: {!r}".format(command),
+                "ERROR: {}".format(verr),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise SemanticError(err_msg) from verr
+
+        if not isinstance(body, dict):
+            err_msg_lines = [
+                "UefiRedfishClient: the verb-line body must be a JSON object.",
+                "COMMAND: {!r}".format(command),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise SemanticError(err_msg) from None
+
+    rtnval = (verb, path, body)
+    return rtnval
 
 
 # ---------------------------------------------------------------------------
@@ -599,6 +730,8 @@ class UefiHostOsClient(UefiClient):
 
 
 __all__ = [
+    "REDFISH_SYSTEM_ID_TOKEN",
+    "REDFISH_VERBS",
     "SHELL_LINE_TERMINATOR",
     "SHELL_STATUS_MARKER",
     "SHELL_STATUS_PROBE",
@@ -606,4 +739,5 @@ __all__ = [
     "UefiHostOsClient",
     "UefiRedfishClient",
     "UefiShellClient",
+    "parse_redfish_verb_line",
 ]
