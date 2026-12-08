@@ -5,7 +5,9 @@
                :mod:`ccai.protocols.uefi.uefiipmisoltransport`.
                The tests mock :class:`subprocess.Popen` and
                :func:`subprocess.run` so the suite runs without an
-               ``ipmitool`` binary or a real BMC.
+               ``ipmitool`` binary or a real BMC.  The activation-evidence
+               tests (MYT-579, D78) start a scripted fake ``ipmitool``
+               through ``sys.executable -c`` instead.
 
     .. moduleauthor:: Myron Walker <myron.walker@gmail.com>
 
@@ -322,8 +324,9 @@ def test_evict_existing_runs_deactivate_first() -> None:
 
     def _popen_factory(argv, stdin=None, stdout=None, stderr=None, env=None):
         fake = _FakePopen(argv=argv, stdin=stdin, stdout=stdout, stderr=stderr)
-        # Leave _exit_code = None so Popen remains "running" and
-        # activation is considered successful.
+        # Leave _exit_code = None so Popen remains "running"; the
+        # activation line on stderr is the connect evidence (MYT-579, D78).
+        fake.stderr = _NonClosingBytesIO(b"[SOL Session operational.  Use ~? for help]\n")
         return fake
 
     with mock.patch("subprocess.run", side_effect=_run_factory):
@@ -576,6 +579,8 @@ def test_password_is_passed_through_the_environment() -> None:
     def _popen_factory(argv, stdin=None, stdout=None, stderr=None, env=None):
         captured_env.append(dict(env) if env is not None else {})
         fake = _FakePopen(argv=argv, stdin=stdin, stdout=stdout, stderr=stderr)
+        # The activation line on stderr is the connect evidence (MYT-579, D78).
+        fake.stderr = _NonClosingBytesIO(b"[SOL Session operational.  Use ~? for help]\n")
         return fake
 
     with mock.patch("subprocess.Popen", side_effect=_popen_factory):
@@ -612,4 +617,331 @@ def test_recv_raises_connection_error_when_ipmitool_exits() -> None:
 
     testbase.assert_true("RMCP+" in str(cm.exception))
     testbase.assert_false(transport.connected)
+    return
+
+
+# ---------------------------------------------------------------------------
+# MYT-579 (D78): connect waits for SOL activation evidence; stderr drain
+# ---------------------------------------------------------------------------
+
+# The real Popen, captured before any test patches ``subprocess.Popen``.
+_REAL_POPEN = subprocess.Popen
+
+# A scripted stand-in for ``ipmitool sol activate``, run with
+# ``sys.executable -c`` so no file and no real ipmitool / BMC is needed and
+# the same code runs on Linux, macOS and Windows.  The behavior is picked by
+# the FAKE_IPMITOOL_MODE environment variable.
+_FAKE_IPMITOOL_CODE = r'''
+import os
+import sys
+import time
+
+mode = os.environ.get("FAKE_IPMITOOL_MODE", "")
+err = sys.stderr.buffer
+
+def wait_for_escape():
+    # Like ipmitool: run until "~." arrives on stdin or stdin closes.
+    seen = b""
+    while True:
+        chunk = sys.stdin.buffer.read1(64)
+        if not chunk:
+            return
+        seen = (seen + chunk)[-8:]
+        if b"~." in seen:
+            return
+
+if mode == "activate_after_delay":
+    err.write(b"Info: connecting to the BMC\n")
+    err.flush()
+    time.sleep(float(os.environ.get("FAKE_IPMITOOL_DELAY", "0.3")))
+    err.write(b"[SOL Session operational.  Use ~? for help]\n")
+    err.flush()
+    wait_for_escape()
+    sys.exit(0)
+elif mode == "exit_error":
+    message = "Error: Unable to establish IPMI v2 / RMCP+ session (password={})\n"
+    err.write(message.format(os.environ.get("IPMI_PASSWORD", "")).encode("utf-8"))
+    err.flush()
+    sys.exit(3)
+elif mode == "silent":
+    # Never prints the activation line and ignores stdin, so it has to be
+    # terminated.
+    while True:
+        time.sleep(0.05)
+elif mode == "flood":
+    noise_line = b"x" * 1023 + b"\n"
+    for _ in range(1024):
+        err.write(noise_line)
+    err.write(b"[sol session   OPERATIONAL. Use ~? for help]\n")
+    err.flush()
+    wait_for_escape()
+    sys.exit(0)
+else:
+    sys.exit(97)
+'''
+
+
+def _scripted_ipmitool(mode: str, started: List[subprocess.Popen]):
+    """
+        Build a ``subprocess.Popen`` replacement that starts the scripted
+        fake ipmitool in ``mode`` (same pipes and environment the transport
+        asked for) and records the started processes.
+
+        :param mode: The FAKE_IPMITOOL_MODE value.
+        :param started: Receives every started process.
+
+        :returns: The Popen replacement.
+    """
+    import os
+    import sys
+
+    def _popen_factory(argv, stdin=None, stdout=None, stderr=None, env=None):
+        child_env = dict(env if env is not None else os.environ)
+        child_env["FAKE_IPMITOOL_MODE"] = mode
+        fake_argv = [sys.executable, "-B", "-c", _FAKE_IPMITOOL_CODE] + list(argv[1:])
+        process = _REAL_POPEN(fake_argv, stdin=stdin, stdout=stdout, stderr=stderr, env=child_env)
+        started.append(process)
+        return process
+
+    return _popen_factory
+
+
+def _drain_threads_alive() -> List[str]:
+    """
+        :returns: The names of live transport drain threads.
+    """
+    import threading
+
+    rtnval = [thd.name for thd in threading.enumerate()
+              if thd.name.startswith("ipmitool-sol-") and thd.is_alive()]
+    return rtnval
+
+
+def _sub_second_aspects(connection_timeout: float, connection_interval: float):
+    """
+        :returns: :class:`UefiCmdAspects` with the given connection timing.
+    """
+    from ccai.protocols.uefi.uefiaspects import UefiCmdAspects
+
+    rtnval = UefiCmdAspects(
+        connection_timeout=connection_timeout,
+        connection_interval=connection_interval,
+    )
+    return rtnval
+
+
+def test_sol_operational_pattern_tolerates_variations() -> None:
+    """
+        MYT-579 (D78): the activation line is matched on its stable
+        prefix, tolerant of whitespace and case.
+    """
+    from ccai.protocols.uefi.uefiipmisoltransport import SOL_SESSION_OPERATIONAL_PATTERN
+
+    for line in (b"[SOL Session operational.  Use ~? for help]",
+                 b"[SOL Session operational. Use ~? for help]",
+                 b"[ sol   session OPERATIONAL ]",
+                 b"Info: x\r\n[SOL Session operational.  Use ~? for help]\r\n"):
+        testbase.assert_true(SOL_SESSION_OPERATIONAL_PATTERN.search(line) is not None)
+    for line in (b"SOL Session operational", b"[SOL payload active]", b""):
+        testbase.assert_true(SOL_SESSION_OPERATIONAL_PATTERN.search(line) is None)
+    return
+
+
+def test_pipe_drain_matches_line_split_across_reads_and_bounds_tail() -> None:
+    """
+        MYT-579 (D78): the drain sees an activation line split across two
+        reads, keeps only a bounded tail and ends at end of file.
+    """
+    from ccai.protocols.uefi.uefiipmisoltransport import STDERR_TAIL_MAX_BYTES, _PipeDrain
+
+    class _ChunkStream:
+        def __init__(self, chunks: List[bytes]) -> None:
+            self._chunks = list(chunks)
+
+        def read1(self, size: int) -> bytes:
+            rtnval = self._chunks.pop(0) if self._chunks else b""
+            return rtnval
+
+    noise = [b"n" * 4096] * ((STDERR_TAIL_MAX_BYTES // 4096) + 8)
+    drain = _PipeDrain(stream=_ChunkStream(noise + [b"[SOL Sess", b"ion operational.  Use ~? for help]\n"]),
+                       name="ipmitool-sol-test-drain")
+    testbase.assert_true(drain.join(5.0))
+    testbase.assert_true(drain.activated.is_set())
+    testbase.assert_true(len(drain._tail) <= STDERR_TAIL_MAX_BYTES)  # type: ignore[attr-defined]
+    excerpt = drain.tail_text()
+    testbase.assert_true(excerpt.startswith("...(earlier output omitted)"))
+    testbase.assert_true("operational" in excerpt)
+    return
+
+
+def test_connect_waits_for_activation_line_then_succeeds() -> None:
+    """
+        MYT-579 (D78): connect() does not trust a live process; it waits
+        for the "[SOL Session operational" line, then succeeds.  The
+        stderr drain runs for the life of the process and disconnect()
+        joins it and reaps ipmitool.
+    """
+    import time
+
+    started: List[subprocess.Popen] = []
+    transport = UefiIpmiSolTransport(credential=_build_credential())
+
+    with mock.patch("subprocess.Popen", side_effect=_scripted_ipmitool("activate_after_delay", started)):
+        begin = time.monotonic()
+        transport.connect(aspects=_sub_second_aspects(connection_timeout=20, connection_interval=1))
+        elapsed = time.monotonic() - begin
+
+    testbase.assert_true(transport.connected)
+    # The fake prints the line 0.3 s after it starts.
+    testbase.assert_true(elapsed >= 0.3)
+    drain = transport._stderr_drain  # type: ignore[attr-defined]
+    testbase.assert_true(drain is not None and drain.is_alive())
+
+    transport.disconnect()
+
+    testbase.assert_false(transport.connected)
+    testbase.assert_false(drain.is_alive())
+    testbase.assert_true(transport._stderr_drain is None)  # type: ignore[attr-defined]
+    testbase.assert_equal(len(started), 1)
+    testbase.assert_true(started[0].poll() is not None)
+    testbase.assert_equal(_drain_threads_alive(), [])
+    return
+
+
+def test_connect_fails_when_ipmitool_exits_before_activation() -> None:
+    """
+        MYT-579 (D78): ipmitool exiting before the activation line fails
+        connect() with ConnectionError carrying the exit code and the
+        drained stderr; the password never appears.
+    """
+    started: List[subprocess.Popen] = []
+    transport = UefiIpmiSolTransport(credential=_build_credential())
+
+    with mock.patch("subprocess.Popen", side_effect=_scripted_ipmitool("exit_error", started)):
+        with testbase.raises(ConnectionError) as cm:
+            transport.connect(aspects=_sub_second_aspects(connection_timeout=0.6, connection_interval=0.2))
+
+    message = str(cm.exception)
+    testbase.assert_true("EXIT_CODE: 3" in message)
+    testbase.assert_true("RMCP+" in message)
+    testbase.assert_true("secret" not in message)
+    testbase.assert_true("secret" not in str(cm.exception.__cause__))
+    testbase.assert_false(transport.connected)
+    testbase.assert_true(len(started) >= 1)
+    for process in started:
+        testbase.assert_true(process.poll() is not None)
+    testbase.assert_equal(_drain_threads_alive(), [])
+    return
+
+
+def test_connect_times_out_without_activation_line() -> None:
+    """
+        MYT-579 (D78): no activation line within the connection timeout
+        fails connect() at about the timeout; ipmitool is stopped and
+        reaped and no drain thread is left behind.
+    """
+    import time
+
+    started: List[subprocess.Popen] = []
+    transport = UefiIpmiSolTransport(credential=_build_credential())
+
+    with mock.patch("subprocess.Popen", side_effect=_scripted_ipmitool("silent", started)):
+        begin = time.monotonic()
+        with testbase.raises(ConnectionError) as cm:
+            transport.connect(aspects=_sub_second_aspects(connection_timeout=0.5, connection_interval=0.5))
+        elapsed = time.monotonic() - begin
+
+    testbase.assert_true("connection timeout" in str(cm.exception))
+    # About the timeout plus the bounded "~." / terminate teardown.
+    testbase.assert_true(elapsed >= 0.5)
+    testbase.assert_true(elapsed < 4.0)
+    testbase.assert_false(transport.connected)
+    testbase.assert_true(transport._process is None)  # type: ignore[attr-defined]
+    testbase.assert_equal(len(started), 1)
+    testbase.assert_true(started[0].poll() is not None)
+    testbase.assert_equal(_drain_threads_alive(), [])
+    return
+
+
+def test_connect_drains_large_stderr_without_blocking() -> None:
+    """
+        MYT-579 (D78): 1 MiB of stderr before the activation line (far
+        more than a pipe buffer) does not block ipmitool; the drain keeps
+        a bounded tail.
+    """
+    from ccai.protocols.uefi.uefiipmisoltransport import STDERR_TAIL_MAX_BYTES
+
+    started: List[subprocess.Popen] = []
+    transport = UefiIpmiSolTransport(credential=_build_credential())
+
+    with mock.patch("subprocess.Popen", side_effect=_scripted_ipmitool("flood", started)):
+        transport.connect(aspects=_sub_second_aspects(connection_timeout=20, connection_interval=1))
+
+    testbase.assert_true(transport.connected)
+    drain = transport._stderr_drain  # type: ignore[attr-defined]
+    testbase.assert_true(len(drain._tail) <= STDERR_TAIL_MAX_BYTES)  # type: ignore[union-attr]
+    transport.disconnect()
+    testbase.assert_true(started[0].poll() is not None)
+    testbase.assert_equal(_drain_threads_alive(), [])
+    return
+
+
+def test_connect_without_evidence_fails_by_default_and_legacy_option_accepts() -> None:
+    """
+        MYT-579 (D78): a process that stays alive but never prints the
+        activation line fails connect() by default; with
+        ``require_activation_evidence=False`` the legacy rule accepts it
+        once it is still alive after ``connection_interval``.
+    """
+    from ccai.errors.exceptions import ConfigurationError
+
+    def _popen_factory(argv, stdin=None, stdout=None, stderr=None, env=None):
+        fake = _FakePopen(argv=argv, stdin=stdin, stdout=stdout, stderr=stderr)
+        return fake
+
+    aspects = _sub_second_aspects(connection_timeout=0.4, connection_interval=0.1)
+
+    strict = UefiIpmiSolTransport(credential=_build_credential())
+    with mock.patch("subprocess.Popen", side_effect=_popen_factory):
+        with testbase.raises(ConnectionError):
+            strict.connect(aspects=aspects)
+    testbase.assert_false(strict.connected)
+
+    legacy = UefiIpmiSolTransport(credential=_build_credential(), require_activation_evidence=False)
+    with mock.patch("subprocess.Popen", side_effect=_popen_factory):
+        legacy.connect(aspects=aspects)
+    testbase.assert_true(legacy.connected)
+    legacy.disconnect()
+
+    with testbase.raises(ConfigurationError):
+        UefiIpmiSolTransport(credential=_build_credential(), require_activation_evidence="no")  # type: ignore[arg-type]
+    return
+
+
+def test_recv_eof_reports_drained_stderr_without_password() -> None:
+    """
+        MYT-579: when the session ends, recv's ConnectionError reports the
+        stderr the drain thread collected (password redacted).
+    """
+    from ccai.protocols.uefi.uefiipmisoltransport import _PipeDrain
+
+    transport = _make_connected_transport()
+    fake = transport._process  # type: ignore[attr-defined]
+    fake._exit_code = 1  # type: ignore[union-attr]
+    fake.stderr = _NonClosingBytesIO(b"Error: SOL payload deactivated by BMC (password=secret)")  # type: ignore[union-attr]
+    transport._stderr_drain = _PipeDrain(stream=fake.stderr, name="ipmitool-sol-test-recv")  # type: ignore[attr-defined]
+
+    def _always_ready(rlist, wlist, xlist, timeout=None):
+        rtnval = (list(rlist), [], [])
+        return rtnval
+
+    with mock.patch("ccai.protocols.uefi.uefiipmisoltransport.select.select", side_effect=_always_ready):
+        with testbase.raises(ConnectionError) as cm:
+            transport.recv_until(pattern=b"Shell>", timeout=5.0)
+
+    message = str(cm.exception)
+    testbase.assert_true("deactivated by BMC" in message)
+    testbase.assert_true("secret" not in message)
+    testbase.assert_false(transport.connected)
+    testbase.assert_equal(_drain_threads_alive(), [])
     return

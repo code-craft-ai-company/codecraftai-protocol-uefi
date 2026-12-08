@@ -237,3 +237,40 @@ that run logs are greppable.
    with session duration and approximate bytes exchanged.
 6. WHEN any BMC command line is logged THEN the system SHALL redact
    `-P <password>` / `--password=<value>` before emission.
+
+### Requirement 12 — Activation Evidence and stderr Drain (MYT-579, D78)
+
+**User Story:** As a test author, I want `connect()` to succeed only when
+the SOL session is really up, so that a slow or failing BMC login is not
+reported as a connected transport.
+
+#### Acceptance Criteria
+
+1. WHEN `ipmitool sol activate` prints its activation line on stderr
+   (matched on the stable prefix `[SOL Session operational`, tolerant of
+   whitespace and case) THEN `connect()` SHALL succeed.
+2. WHEN `ipmitool` exits before printing the activation line THEN the
+   attempt SHALL fail; `connect()` SHALL retry every
+   `aspects.connection_interval` and, once
+   `aspects.connection_timeout` has elapsed, SHALL raise
+   `ConnectionError` carrying the last exit code and a bounded excerpt of
+   the `ipmitool` stderr (chained from the `UefiTransportError` with the
+   stdout / stderr `details`).  `SOL already active` (without eviction)
+   and `Deactivation failed` keep raising `UefiTransportError` at once.
+3. WHEN `aspects.connection_timeout` elapses without the activation line
+   THEN `connect()` SHALL stop `ipmitool` (`~.`, `terminate`, `kill`),
+   reap it, join the stderr reader thread and raise `ConnectionError`.
+4. The wait SHALL be bounded only by `aspects.connection_timeout`; no
+   hard-coded activation wait SHALL be used (D31).
+5. The `ipmitool` stderr SHALL be drained on a daemon thread for the life
+   of the process, keeping only the last 64 KiB; the thread SHALL end at
+   end of file and SHALL be joined by `disconnect()`.  The stderr
+   excerpt SHALL also be reported when the session ends during `recv`.
+6. The BMC password SHALL be redacted from every stderr / stdout excerpt
+   placed in an exception.
+7. WHEN the transport is constructed with
+   `require_activation_evidence=False` (for `ipmitool` builds that do not
+   print the activation line) THEN `connect()` SHALL also accept a
+   session whose `ipmitool` is still running
+   `aspects.connection_interval` seconds after it was started (the legacy
+   rule; formerly a fixed 1 s).  The default is `True`.
