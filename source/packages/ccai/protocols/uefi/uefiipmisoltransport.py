@@ -21,6 +21,7 @@ import os
 import re
 import select
 import subprocess
+import threading
 import time
 
 from typing import Any, Dict, List, Optional, Union
@@ -48,6 +49,198 @@ TERMINATE_TO_KILL_GRACE_SECONDS = 5.0
 
 DEFAULT_RECV_CHUNK = 4096
 
+# ``ipmitool sol activate`` prints ``[SOL Session operational.  Use ~? for
+# help]`` on stderr once the SOL payload is up.  Only the stable prefix is
+# matched, tolerant of whitespace and case variations between versions
+# (MYT-579, D78).
+SOL_SESSION_OPERATIONAL_PATTERN = re.compile(rb"\[\s*SOL\s+Session\s+operational", re.IGNORECASE)
+
+# The stderr drain keeps only the most recent output so error messages can
+# show what ipmitool said without unbounded memory growth.
+STDERR_TAIL_MAX_BYTES = 64 * 1024
+
+# Error messages carry at most this many characters of the drained output.
+STDERR_EXCERPT_MAX_CHARS = 2048
+
+# Bytes of the previous chunk kept so an activation line split across two
+# reads is still matched.
+_ACTIVATION_SCAN_CARRY_BYTES = 256
+
+# Poll granularity (not a timeout) of the activation wait; the wait itself
+# is bounded by ``aspects.connection_timeout``.
+_ACTIVATION_POLL_SECONDS = 0.05
+
+PASSWORD_REDACTION = "***REDACTED***"
+
+
+# ---------------------------------------------------------------------------
+# _PipeDrain
+# ---------------------------------------------------------------------------
+
+class _PipeDrain:
+    """
+        Reads a subprocess pipe on a daemon thread until the pipe reaches
+        end of file, keeping a bounded tail of the output.  Used for the
+        ``ipmitool`` stderr pipe for the whole life of the process, so the
+        pipe never fills (which would block ``ipmitool``) and its contents
+        remain available for error messages.  While reading it watches for
+        the SOL activation line and sets :attr:`activated` when seen.
+    """
+
+    def __init__(self, stream: Any, name: str,
+                       tail_max_bytes: int = STDERR_TAIL_MAX_BYTES) -> None:
+        """
+            Construct the drain and start its daemon reader thread.
+
+            :param stream: The readable binary pipe to drain.
+            :param name: The reader thread name (for debugging).
+            :param tail_max_bytes: How many of the most recent bytes to keep.
+        """
+        self._stream = stream
+        self._tail_max_bytes = tail_max_bytes
+        self._lock = threading.Lock()
+        self._tail = bytearray()
+        self._total_bytes = 0
+        self._carry = b""
+        self._read_error: Optional[BaseException] = None
+        self.activated = threading.Event()
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+        return
+
+    @property
+    def thread(self) -> threading.Thread:
+        """
+            :returns: The daemon reader thread.
+        """
+        rtnval = self._thread
+        return rtnval
+
+    def is_alive(self) -> bool:
+        """
+            :returns: ``True`` while the reader thread is still running
+                      (the pipe has not reached end of file).
+        """
+        rtnval = self._thread.is_alive()
+        return rtnval
+
+    def join(self, timeout: float) -> bool:
+        """
+            Wait for the reader thread to end.
+
+            :param timeout: Seconds to wait at most.
+
+            :returns: ``True`` when the reader thread has ended.
+        """
+        self._thread.join(timeout)
+        rtnval = not self._thread.is_alive()
+        return rtnval
+
+    def tail_text(self, redact: Optional[str] = None,
+                        max_chars: int = STDERR_EXCERPT_MAX_CHARS) -> str:
+        """
+            Return a bounded, decoded excerpt of the most recent output.
+
+            :param redact: A secret to replace with
+                           :data:`PASSWORD_REDACTION` before the excerpt
+                           is cut, so no fragment of it can leak.
+            :param max_chars: The excerpt length bound.
+
+            :returns: The excerpt; prefixed with an omission marker when
+                      earlier output was dropped.
+        """
+        with self._lock:
+            tail_bytes = bytes(self._tail)
+            total_bytes = self._total_bytes
+
+        rtnval = _bounded_excerpt(text=tail_bytes.decode("utf-8", errors="replace"),
+                                  redact=redact, max_chars=max_chars,
+                                  dropped_bytes=total_bytes - len(tail_bytes))
+        return rtnval
+
+    def _run(self) -> None:
+        """
+            Reader thread body: read until end of file or a read error.
+        """
+        stream = self._stream
+        reader = getattr(stream, "read1", None)
+        if reader is None:
+            reader = stream.read
+
+        while True:
+            try:
+                chunk = reader(DEFAULT_RECV_CHUNK)
+            except (OSError, ValueError) as rderr:
+                # The pipe was closed under us or broke; either way there is
+                # nothing more to drain.  Kept for debugging.
+                self._read_error = rderr
+                break
+
+            if not chunk:
+                break
+
+            chunk = bytes(chunk)
+            with self._lock:
+                self._tail.extend(chunk)
+                self._total_bytes += len(chunk)
+                overflow = len(self._tail) - self._tail_max_bytes
+                if overflow > 0:
+                    del self._tail[:overflow]
+
+            if not self.activated.is_set():
+                window = self._carry + chunk
+                if SOL_SESSION_OPERATIONAL_PATTERN.search(window) is not None:
+                    self.activated.set()
+                self._carry = window[-_ACTIVATION_SCAN_CARRY_BYTES:]
+        return
+
+
+def _bounded_excerpt(text: str, redact: Optional[str], max_chars: int,
+                     dropped_bytes: int = 0) -> str:
+    """
+        Redact ``redact`` from ``text`` and keep at most the last
+        ``max_chars`` characters.
+
+        :param text: The decoded output.
+        :param redact: A secret to remove, or ``None``.
+        :param max_chars: The excerpt length bound.
+        :param dropped_bytes: Bytes of earlier output already dropped.
+
+        :returns: The excerpt.
+    """
+    if redact:
+        text = text.replace(redact, PASSWORD_REDACTION)
+    text = text.strip()
+    truncated = dropped_bytes > 0
+    if len(text) > max_chars:
+        text = text[-max_chars:]
+        truncated = True
+    if truncated:
+        text = "...(earlier output omitted) " + text
+    return text
+
+
+class _ActivationExitError(UefiTransportError):
+    """
+        One activation attempt failed because ``ipmitool`` exited before
+        printing the SOL activation line.  ``connect()`` retries it until
+        ``aspects.connection_timeout`` and then raises
+        :class:`ConnectionError` chained from the last one.
+    """
+
+    def __init__(self, message: str, details: List[str], exit_code: Optional[int],
+                       stderr_excerpt: str) -> None:
+        """
+            :param message: The error message.
+            :param details: The detail lines (stdout / stderr excerpts).
+            :param exit_code: The ``ipmitool`` exit code.
+            :param stderr_excerpt: Bounded, password-redacted stderr.
+        """
+        UefiTransportError.__init__(self, message, details=details)
+        self.exit_code = exit_code
+        self.stderr_excerpt = stderr_excerpt
+        return
+
 
 # ---------------------------------------------------------------------------
 # UefiIpmiSolTransport
@@ -72,12 +265,25 @@ class UefiIpmiSolTransport:
         ``evict_existing=True``; when ``False`` (the default) an
         "SOL already active" condition raises
         :class:`ccai.protocols.uefi.uefiexceptions.UefiTransportError`.
+
+        ``connect()`` treats the session as established only when
+        ``ipmitool`` prints its activation line (``[SOL Session
+        operational.  Use ~? for help]``) on stderr, bounded by
+        ``aspects.connection_timeout`` (MYT-579, D78).  ``ipmitool``
+        stderr is drained on a daemon thread for the life of the process;
+        the last :data:`STDERR_TAIL_MAX_BYTES` are kept for error
+        messages (with the password redacted).  For an ``ipmitool`` build
+        that never prints the activation line, pass
+        ``require_activation_evidence=False`` to accept the session once
+        the process is still running ``aspects.connection_interval``
+        seconds after it was started (the legacy rule).
     """
 
     def __init__(self, credential: UefiIpmiCredential,
                        aspects: UefiCmdAspects = DEFAULT_CMD_ASPECTS,
                        evict_existing: bool = False,
-                       use_pyghmi: bool = False) -> None:
+                       use_pyghmi: bool = False,
+                       require_activation_evidence: bool = True) -> None:
         """
             Construct a new :class:`UefiIpmiSolTransport`.  All instance
             variables are initialized here; nothing is lazily introduced
@@ -95,9 +301,27 @@ class UefiIpmiSolTransport:
                                    to raise.
             :param use_pyghmi: Must be ``False``; the ``pyghmi`` backend
                                was removed.
+            :param require_activation_evidence: When ``True`` (the
+                               default) ``connect()`` succeeds only once
+                               ``ipmitool`` prints ``[SOL Session
+                               operational`` on stderr.  When ``False``
+                               (compatibility with ``ipmitool`` builds
+                               that do not print that line) the session
+                               is also accepted when ``ipmitool`` is
+                               still running ``aspects.connection_interval``
+                               seconds after it was started.
 
             :raises: ConfigurationError
         """
+        if not isinstance(require_activation_evidence, bool):
+            err_msg_lines = [
+                "UefiIpmiSolTransport: 'require_activation_evidence' must be a bool.",
+                "GOT: value={!r} type={}".format(require_activation_evidence,
+                                                 type(require_activation_evidence).__name__),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise ConfigurationError(err_msg) from None
+
         if use_pyghmi is not False:
             err_msg_lines = [
                 "UefiIpmiSolTransport: the 'pyghmi' backend has been removed; 'use_pyghmi' must be False.",
@@ -112,8 +336,11 @@ class UefiIpmiSolTransport:
         self._credential = credential
         self._aspects = aspects
         self._evict_existing = evict_existing
+        self._require_activation_evidence = require_activation_evidence
 
         self._process: Optional[subprocess.Popen] = None
+        self._stderr_drain: Optional[_PipeDrain] = None
+        self._stdout_drain: Optional[_PipeDrain] = None
 
         self._read_buffer: bytearray = bytearray()
         self._connected: bool = False
@@ -149,16 +376,24 @@ class UefiIpmiSolTransport:
 
     def connect(self, aspects: Optional[UefiCmdAspects] = None) -> None:
         """
-            Activate the SOL session.  Honors
-            ``aspects.connection_timeout`` and
-            ``aspects.connection_interval`` by retrying activation until
-            either success or the deadline.
+            Activate the SOL session.  Each attempt starts ``ipmitool sol
+            activate`` and waits for its activation line (``[SOL Session
+            operational``) on stderr; the whole connect, including that
+            wait, is bounded by ``aspects.connection_timeout``.  When
+            ``ipmitool`` exits before activating, the attempt is retried
+            every ``aspects.connection_interval`` until the deadline.
 
             :param aspects: Optional per-call overrides.  When ``None``
                             the instance default supplied at
                             construction is used.
 
-            :raises: UefiTransportError
+            :raises: UefiTransportError for "SOL already active" (without
+                     eviction) and "Deactivation failed";
+                     ConnectionError when no attempt activated the
+                     session before ``aspects.connection_timeout``
+                     (the message carries the last exit code and a
+                     bounded, password-redacted excerpt of the
+                     ``ipmitool`` stderr).
         """
         if aspects is not None:
             effective_aspects = aspects
@@ -173,7 +408,7 @@ class UefiIpmiSolTransport:
         while True:
             attempt_count += 1
             try:
-                self._connect_ipmitool()
+                self._connect_ipmitool(deadline=deadline, aspects=effective_aspects)
 
                 self._session_start_ts = time.monotonic()
                 self._connected = True
@@ -188,6 +423,10 @@ class UefiIpmiSolTransport:
                     # Caller opted out of eviction; surface immediately.
                     raise
 
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(interval, remaining))
+
             if time.monotonic() >= deadline:
                 err_msg_lines = [
                     "Timed out activating SOL session.",
@@ -195,12 +434,14 @@ class UefiIpmiSolTransport:
                     "BACKEND: ipmitool",
                     "ATTEMPTS: {}".format(attempt_count),
                     "CONNECTION_TIMEOUT: {}".format(effective_aspects.connection_timeout),
-                    "LAST_ERROR: {!r}".format(last_exc),
                 ]
+                if isinstance(last_exc, _ActivationExitError):
+                    err_msg_lines.append("EXIT_CODE: {}".format(last_exc.exit_code))
+                    err_msg_lines.append("STDERR: {}".format(last_exc.stderr_excerpt))
+                else:
+                    err_msg_lines.append("LAST_ERROR: {}".format(last_exc))
                 err_msg = os.linesep.join(err_msg_lines)
-                raise UefiTransportError(err_msg, details=list(err_msg_lines[1:])) from last_exc
-
-            time.sleep(interval)
+                raise ConnectionError(err_msg) from last_exc
         return
 
     def disconnect(self) -> None:
@@ -486,14 +727,21 @@ class UefiIpmiSolTransport:
 
         return completed
 
-    def _connect_ipmitool(self) -> None:
+    def _connect_ipmitool(self, deadline: float, aspects: UefiCmdAspects) -> None:
         """
             Activate a SOL session using the ``ipmitool`` subprocess
             backend.  Handles optional eviction of an existing session,
-            detection of ``SOL already active``, and translation of any
-            non-zero exit into :class:`UefiTransportError`.
+            starts the stderr drain, waits for the activation evidence
+            (bounded by ``deadline``), detects ``SOL already active``, and
+            translates an exit before activation into
+            :class:`UefiTransportError`.  On any failure the process is
+            stopped and reaped and the drain thread joined.
 
-            :raises: UefiTransportError
+            :param deadline: The ``time.monotonic()`` value derived from
+                             ``aspects.connection_timeout``.
+            :param aspects: The effective aspects.
+
+            :raises: UefiTransportError, ConnectionError
         """
         if self._evict_existing:
             deactivate_completed = self._run_ipmitool_oneshot(
@@ -537,71 +785,163 @@ class UefiIpmiSolTransport:
             raise UefiTransportError(err_msg, details=list(err_msg_lines[1:])) from fnferr
 
         self._process = process
+        # Drain stderr for the whole life of the process (MYT-579): an
+        # undrained pipe can fill and block ipmitool, and its contents are
+        # the evidence of activation or failure.
+        if process.stderr is not None:
+            self._stderr_drain = _PipeDrain(
+                stream=process.stderr,
+                name="ipmitool-sol-stderr-{}".format(getattr(process, "pid", "?")),
+            )
 
-        # Give ipmitool a moment to either successfully activate the SOL
-        # payload or exit with an "already active" diagnostic.  A short
-        # grace period covers the common-case latency without blocking
-        # for a long time on success.
-        early_exit_deadline = time.monotonic() + 1.0
-        early_exit_code: Optional[int] = None
-        while time.monotonic() < early_exit_deadline:
-            poll_result = process.poll()
-            if poll_result is not None:
-                early_exit_code = poll_result
-                break
-            time.sleep(0.05)
+        activated = False
+        try:
+            self._wait_for_activation(process=process, deadline=deadline, aspects=aspects)
+            activated = True
+        finally:
+            if not activated and self._process is process:
+                # Any failure (including an interrupt) must not leave ipmitool
+                # or the drain thread behind.  Never raises.
+                self._disconnect_ipmitool()
+        return
 
-        if early_exit_code is not None:
-            stdout_bytes = b""
-            stderr_bytes = b""
-            try:
-                stdout_bytes, stderr_bytes = process.communicate(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                # The captured output only enriches the error raised below; the
-                # early exit code is already known, so report without the output.
-                pass
-            except ValueError:
-                # The pipes were already closed, so there is no output to collect;
-                # the error raised below still reports the early exit code.
-                pass
+    def _wait_for_activation(self, process: Any, deadline: float,
+                                   aspects: UefiCmdAspects) -> None:
+        """
+            Wait for evidence that ``ipmitool`` activated the SOL session:
+            the ``[SOL Session operational`` line on stderr.  With
+            ``require_activation_evidence=False`` the legacy rule also
+            accepts a process still running ``aspects.connection_interval``
+            seconds after it was started.
 
-            stdout_text = stdout_bytes.decode("utf-8", errors="replace") if stdout_bytes is not None else ""
-            stderr_text = stderr_bytes.decode("utf-8", errors="replace") if stderr_bytes is not None else ""
-            combined_output = stdout_text + stderr_text
+            :param process: The ``ipmitool sol activate`` process.
+            :param deadline: The ``time.monotonic()`` value derived from
+                             ``aspects.connection_timeout`` that bounds
+                             the wait.
+            :param aspects: The effective aspects.
 
-            self._process = None
+            :raises: UefiTransportError (``ipmitool`` exited first),
+                     ConnectionError (no evidence before the deadline)
+        """
+        drain = self._stderr_drain
+        if self._require_activation_evidence:
+            alive_accept_at: Optional[float] = None
+        else:
+            alive_accept_at = min(deadline, time.monotonic() + float(aspects.connection_interval))
 
-            if SOL_ALREADY_ACTIVE_SENTINEL in combined_output:
-                err_msg_lines = [
-                    "A SOL session is already active on the target.",
-                    "HOST: {}".format(self._credential.host),
-                    "CONDITION: {}".format(SOL_ALREADY_ACTIVE_SENTINEL),
-                    "EXIT_CODE: {}".format(early_exit_code),
-                ]
-                err_msg = os.linesep.join(err_msg_lines)
-                details_lines = [
-                    "STDOUT:",
-                    stdout_text,
-                    "STDERR:",
-                    stderr_text,
-                ]
-                raise UefiTransportError(err_msg, details=details_lines) from None
+        while True:
+            exit_code = process.poll()
+            if exit_code is not None:
+                self._raise_activation_exit(process=process, exit_code=exit_code)
 
+            if drain is not None and drain.activated.is_set():
+                return
+
+            now = time.monotonic()
+            if alive_accept_at is not None and now >= alive_accept_at:
+                # Legacy rule (require_activation_evidence=False): still
+                # running after the connection interval.
+                return
+
+            if now >= deadline:
+                self._raise_activation_timeout(process=process, aspects=aspects)
+
+            wait_seconds = min(_ACTIVATION_POLL_SECONDS, deadline - now)
+            if drain is not None:
+                drain.activated.wait(wait_seconds)
+            else:
+                time.sleep(wait_seconds)
+        return
+
+    def _raise_activation_exit(self, process: Any, exit_code: int) -> None:
+        """
+            ``ipmitool`` exited before activating the SOL session: reap it,
+            collect its output and raise.
+
+            :param process: The exited ``ipmitool`` process.
+            :param exit_code: Its exit code.
+
+            :raises: UefiTransportError
+        """
+        stderr_drain = self._stderr_drain
+
+        # The process has exited, so its pipes reach end of file; read
+        # stdout on a drain too so a stuck pipe can never block connect().
+        stdout_drain: Optional[_PipeDrain] = None
+        if process.stdout is not None:
+            stdout_drain = _PipeDrain(
+                stream=process.stdout,
+                name="ipmitool-sol-stdout-{}".format(getattr(process, "pid", "?")),
+            )
+            self._stdout_drain = stdout_drain
+
+        # Reaps the process, joins both drains and releases the handles.
+        self._disconnect_ipmitool()
+
+        password = self._credential.password
+        stdout_text = stdout_drain.tail_text(redact=password) if stdout_drain is not None else ""
+        stderr_text = stderr_drain.tail_text(redact=password) if stderr_drain is not None else ""
+        combined_output = stdout_text + stderr_text
+
+        details_lines = [
+            "STDOUT:",
+            stdout_text,
+            "STDERR:",
+            stderr_text,
+        ]
+
+        if SOL_ALREADY_ACTIVE_SENTINEL in combined_output:
             err_msg_lines = [
-                "ipmitool exited before SOL activation completed.",
+                "A SOL session is already active on the target.",
                 "HOST: {}".format(self._credential.host),
-                "EXIT_CODE: {}".format(early_exit_code),
+                "CONDITION: {}".format(SOL_ALREADY_ACTIVE_SENTINEL),
+                "EXIT_CODE: {}".format(exit_code),
             ]
             err_msg = os.linesep.join(err_msg_lines)
-            details_lines = [
-                "STDOUT:",
-                stdout_text,
-                "STDERR:",
-                stderr_text,
-            ]
             raise UefiTransportError(err_msg, details=details_lines) from None
 
-        return
+        err_msg_lines = [
+            "ipmitool exited before SOL activation completed.",
+            "HOST: {}".format(self._credential.host),
+            "EXIT_CODE: {}".format(exit_code),
+        ]
+        err_msg = os.linesep.join(err_msg_lines)
+        raise _ActivationExitError(err_msg, details=details_lines, exit_code=exit_code,
+                                   stderr_excerpt=stderr_text) from None
+
+    def _raise_activation_timeout(self, process: Any, aspects: UefiCmdAspects) -> None:
+        """
+            No activation evidence arrived before the connection deadline:
+            stop and reap ``ipmitool``, join the drain, and raise.
+
+            :param process: The still-running ``ipmitool`` process.
+            :param aspects: The effective aspects.
+
+            :raises: ConnectionError
+        """
+        stderr_drain = self._stderr_drain
+
+        # Sends "~.", then terminate / kill, reaps, and joins the drain.
+        self._disconnect_ipmitool()
+
+        exit_code = process.poll()
+        if stderr_drain is not None:
+            stderr_text = stderr_drain.tail_text(redact=self._credential.password)
+        else:
+            stderr_text = ""
+
+        err_msg_lines = [
+            "ipmitool did not report an operational SOL session before the connection timeout.",
+            "HOST: {}".format(self._credential.host),
+            "CONNECTION_TIMEOUT: {}".format(aspects.connection_timeout),
+            "EXPECTED: '[SOL Session operational' on ipmitool stderr",
+            "EXIT_CODE: {} (after ipmitool was stopped)".format(exit_code),
+            "STDERR: {}".format(stderr_text),
+            "HINT: for an ipmitool build that does not print the activation line, construct the",
+            "      transport with require_activation_evidence=False.",
+        ]
+        err_msg = os.linesep.join(err_msg_lines)
+        raise ConnectionError(err_msg)
 
     def _disconnect_ipmitool(self) -> None:
         """
@@ -669,9 +1009,20 @@ class UefiIpmiSolTransport:
                         # has already been sent a kill.
                         pass
 
-            # Drain stdout/stderr handles so file descriptors close.
+            # The process is gone, so its pipes reach end of file and the
+            # drain threads end; join them before closing their handles.
+            # A handle whose drain is still reading (a pipe kept open by
+            # some other holder) is left open: closing a buffered pipe
+            # while another thread reads it can block.
+            busy_handles = []
+            for drain, handle in ((self._stdout_drain, process.stdout),
+                                  (self._stderr_drain, process.stderr)):
+                if drain is not None and not drain.join(TERMINATE_TO_KILL_GRACE_SECONDS):
+                    busy_handles.append(handle)
+
+            # Close stdout/stderr handles so file descriptors close.
             for handle in (process.stdout, process.stderr):
-                if handle is not None:
+                if handle is not None and handle not in busy_handles:
                     try:
                         handle.close()
                     except (OSError, ValueError):
@@ -680,6 +1031,8 @@ class UefiIpmiSolTransport:
                         pass
 
         self._process = None
+        self._stdout_drain = None
+        self._stderr_drain = None
         return
 
     def _send_ipmitool(self, data: bytes) -> int:
@@ -798,29 +1151,39 @@ class UefiIpmiSolTransport:
         """
         exit_code: Optional[int] = None
         stderr_text = ""
+        password = self._credential.password
+        stderr_drain = self._stderr_drain
         try:
             exit_code = process.wait(timeout=1.0)
         except subprocess.TimeoutExpired:
             # The pipe closed but the process has not been reaped yet; the
             # session is gone either way.
             exit_code = None
-        if exit_code is not None and process.stderr is not None:
+        if stderr_drain is None and exit_code is not None and process.stderr is not None:
+            # No drain thread owns stderr (the process was attached without
+            # connect()); read what is left directly.
             try:
-                stderr_text = process.stderr.read().decode("utf-8", errors="replace")
+                raw_text = process.stderr.read().decode("utf-8", errors="replace")
+                stderr_text = _bounded_excerpt(text=raw_text, redact=password,
+                                               max_chars=STDERR_EXCERPT_MAX_CHARS)
             except (OSError, ValueError):
                 # The stderr text only enriches the message below.
                 stderr_text = ""
 
-        # Release the process handles (never raises), then report.
+        # Release the process handles and join the stderr drain (never
+        # raises), then report what the drain collected.
         self._disconnect_ipmitool()
         self._connected = False
         self._session_start_ts = None
+
+        if stderr_drain is not None:
+            stderr_text = stderr_drain.tail_text(redact=password)
 
         err_msg_lines = [
             "The 'ipmitool' SOL session ended (stdout reached end of file).",
             "HOST: {}".format(self._credential.host),
             "EXIT_CODE: {}".format(exit_code),
-            "STDERR: {}".format(stderr_text.strip()),
+            "STDERR: {}".format(stderr_text),
         ]
         err_msg = os.linesep.join(err_msg_lines)
         raise ConnectionError(err_msg)
@@ -831,4 +1194,6 @@ __all__ = [
     "SOL_ALREADY_ACTIVE_SENTINEL",
     "DEACTIVATION_FAILED_SENTINEL",
     "SOL_ESCAPE_SEQUENCE",
+    "SOL_SESSION_OPERATIONAL_PATTERN",
+    "STDERR_TAIL_MAX_BYTES",
 ]

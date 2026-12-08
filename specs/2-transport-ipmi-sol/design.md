@@ -251,6 +251,43 @@ def connect(self, aspects: Optional[UefiAspects] = None) -> None:
         time.sleep(effective.connection_interval)
 ```
 
+### Activation Evidence (MYT-579, D78)
+
+As implemented in `uefiipmisoltransport.py`: a live `ipmitool` process is
+not proof of a SOL session (it may still be logging in, or about to exit
+with an authentication error).  Each activation attempt therefore:
+
+1. starts `ipmitool ... -E sol activate` (password in `IPMI_PASSWORD`);
+2. starts a `_PipeDrain` daemon thread on the process's stderr.  It reads
+   until end of file for the whole life of the process (so the pipe can
+   never fill and block `ipmitool`), keeps the last
+   `STDERR_TAIL_MAX_BYTES` (64 KiB), and sets an `activated` event when
+   `SOL_SESSION_OPERATIONAL_PATTERN`
+   (`\[\s*SOL\s+Session\s+operational`, case-insensitive) is seen —
+   `ipmitool` prints `[SOL Session operational.  Use ~? for help]` once
+   the payload is up;
+3. waits until one of:
+   * the process exits → the attempt fails (`UefiTransportError`, or the
+     `SOL already active` error); `connect()` retries every
+     `connection_interval` and finally raises `ConnectionError` with the
+     exit code and a bounded (2048 characters), password-redacted stderr
+     excerpt;
+   * the activation line is seen → connected;
+   * the deadline derived from `connection_timeout` passes → `ipmitool`
+     is stopped (`~.`, `terminate`, `kill`) and reaped, the drain thread
+     joined, and `ConnectionError` raised.
+
+`disconnect()` (and every failure path) reaps the process, joins the
+drain thread and only then closes the pipe handles.  `recv`'s end-of-file
+`ConnectionError` reports the drained stderr.
+
+Compatibility: `UefiIpmiSolTransport(..., require_activation_evidence=False)`
+restores the legacy rule for `ipmitool` builds that never print the
+activation line: the session is also accepted when `ipmitool` is still
+running `connection_interval` seconds after it started (previously a
+hard-coded 1 s).  The activation line, when printed, is still honored
+immediately.
+
 ### `cmdredact.py`
 
 ```python
@@ -329,7 +366,8 @@ forwarded unchanged.
 | `ipmitool` binary not on PATH                                 | `UefiTransportError`   | searched PATH                                      |
 | Existing SOL session + `evict_existing=False`                 | `UefiTransportError`   | session holder (user / IP) if available            |
 | `sol deactivate` returns "Deactivation failed"                | `UefiTransportError`   | raw tool output, redacted argv                     |
-| `connection_timeout` elapsed                                  | `TimeoutError`         | BMC host, attempts, elapsed, last exc              |
+| `connection_timeout` elapsed                                  | `ConnectionError`      | BMC host, attempts, last exit code, stderr excerpt |
+| No `[SOL Session operational` line before `connection_timeout`| `ConnectionError`      | BMC host, timeout, stderr excerpt (process reaped) |
 | `must_connect=True` + connect failure                         | `ConnectionError`      | BMC host, last exc                                 |
 | `read_until` pattern not observed                             | `TimeoutError`         | pattern, timeout, `.partial` length                |
 | SOL session drops mid-`read_until`                            | `ConnectionError`      | BMC host, bytes seen                               |
@@ -382,6 +420,14 @@ credentials in their repr, so no extra redaction is required there.
 * `connect()` honors every `ActionPattern`; `DO_WHILE_SUCCESS` raises
   `SemanticError`.
 * Context-manager entry/exit calls connect/disconnect.
+* Activation evidence (MYT-579, D78), with a scripted fake `ipmitool`
+  run through `sys.executable -c` (no real BMC): line after a delay
+  (connect waits, then succeeds); exit before activation
+  (`ConnectionError` with exit code and stderr, password absent); no line
+  within a sub-second timeout (fails at about the timeout, process
+  reaped, no drain thread left); 1 MiB of stderr does not block;
+  `disconnect()` joins the drain thread; the
+  `require_activation_evidence=False` legacy rule.
 
 ### Unit tests (`test_ipmitool_backend.py`)
 
